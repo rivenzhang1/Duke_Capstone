@@ -27,6 +27,8 @@ Every scalar here (`noise_sigma`, `mood_phi`, `mood_sigma`) comes from
 Public surface:
     demand_factors(archetype_cfg, capacity, d, start, event_mult) -> dict[str, float]
     demand_intensity(archetype_cfg, capacity, d, start, mood, event_mult, rng, noise_sigma) -> float
+    public_demand_intensity(archetype_cfg, capacity, d, start, is_event) -> float
+    event_prior(archetype_cfg) -> float
     mood_path(rng, n_days, phi, sigma, burn_in) -> np.ndarray
 """
 
@@ -120,3 +122,34 @@ def demand_intensity(
     t = (d - start).days
     eps = float(np.exp(rng.normal(0.0, 1.0) * noise_sigma + mood[t]))
     return known * eps
+
+
+def event_prior(archetype_cfg: ArchetypeConfig) -> float:
+    """The public expectation of an event's uplift: the midpoint of the archetype's range.
+
+    Event records carry no type, so the archetype range is all a pricer can know in advance.
+    """
+    lo, hi = archetype_cfg.event_mult
+    return 0.5 * (lo + hi)
+
+
+def public_demand_intensity(
+    archetype_cfg: ArchetypeConfig,
+    capacity: float,
+    d: date,
+    start: date,
+    is_event: bool,
+) -> float:
+    """lambda as a pricer could know it before booking: the deterministic factors only.
+
+    The pricing information boundary (docs/price-elasticity-design-v3.md §4.1). Deliberately takes
+    no `mood`, no `rng` and no sampled `event_mult` — only whether an event occurs — so nothing
+    derived from the hidden residual can reach a posted price. Prices built from this may correlate
+    with demand through the public calendar; they must not encode `eps`, `mood` or the realised
+    event uplift.
+    """
+    event_mult = event_prior(archetype_cfg) if is_event else 1.0
+    known = 1.0
+    for value in demand_factors(archetype_cfg, capacity, d, start, event_mult).values():
+        known *= value
+    return known

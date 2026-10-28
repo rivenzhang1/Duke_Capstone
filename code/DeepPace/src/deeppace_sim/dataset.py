@@ -35,6 +35,8 @@ class LoadedDataset:
     promo_calendar: pd.DataFrame | None
     event_calendar: pd.DataFrame | None
     full_grid: bool
+    price_truth: pd.DataFrame | None = None
+    """Per-cell pricing latents (elasticity datasets only, bucketed grid). Truth side, not input."""
     """True when `on_books` is the complete 0..k_max grid rather than the bucketed one.
 
     Increment-based checks (the booking-DOW ripple, the promo diagonals) need consecutive DTA to
@@ -45,6 +47,11 @@ class LoadedDataset:
     @property
     def has_latents(self) -> bool:
         return all(c in self.ground_truth.columns for c in _LATENT_COLUMNS)
+
+    @property
+    def priced(self) -> bool:
+        """Generated with `elasticity_enabled`: the price schema, not the legacy `adr` one."""
+        return bool(self.config.get("constants", {}).get("elasticity_enabled", False))
 
     @property
     def generator_hash(self) -> str:
@@ -133,4 +140,5 @@ class LoadedDataset:
             promo_calendar=maybe("promo_calendar.parquet"),
             event_calendar=maybe("event_calendar.parquet"),
             full_grid=use_full,
+            price_truth=maybe("price_truth.parquet"),
         )

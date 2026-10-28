@@ -240,6 +240,40 @@ class GeneratorConstants:
     adr_closein_amp: float = 0.10
     adr_closein_tau: float = 6.0
 
+    # --- price-demand elasticity (opt-in) — docs/price-elasticity-design-v3.md ---
+    # Every field from here down is in PRICE_FIELDS: dropped from the hash and the snapshot while
+    # `elasticity_enabled` is False, so a disabled run hashes and serialises exactly as before.
+    elasticity_enabled: bool = False
+    price_position: tuple[float, float] = (0.90, 1.10)
+    comp_position_noise: float = 0.05
+    comp_position_range: tuple[float, float] = (0.80, 1.20)
+    reference_dow_month_damp: float = 0.35
+    """rho: how much of the archetype's demand calendar shows up as rate texture."""
+    pricing_forecast_sigma: float = 0.0
+    """Independent log-noise on the pricing forecast; by design no skill on the hidden residual."""
+    price_elasticity_ref_far: float = 0.83
+    """Own-price elasticity *at the public reference price*, far from arrival — not everywhere."""
+    price_elasticity_ref_near: float = 0.90
+    price_elasticity_ref_tau: float = 45.0
+    purchase_shape: float = 2.0
+    """`a` of the purchase-probability curve; high-price demand decays like P^-a."""
+    price_elasticity_comp_far: float = 0.05
+    price_elasticity_comp_near: float = 0.30
+    price_elasticity_comp_tau: float = 45.0
+    comp_log_response_scale: float = 0.60
+    """`b_c`: competitor response saturates at exp(+-gamma * b_c)."""
+    comp_market_phi: float = 0.90
+    comp_market_sigma: float = 0.08
+    comp_set_booking_phi: float = 0.65
+    comp_set_booking_sigma: float = 0.07
+    comp_stay_phi: float = 0.85
+    comp_stay_sigma: float = 0.03
+    """All three competitor sigmas at 0.0 is the explicit neutral-market override (index == 1)."""
+
+    def __post_init__(self) -> None:
+        if self.elasticity_enabled:
+            _validate_price_constants(self)
+
     @classmethod
     def from_snapshot(cls, snapshot: dict) -> GeneratorConstants:
         """Rebuild from a written `config.json`.
@@ -255,6 +289,64 @@ class GeneratorConstants:
             if k in types
         }
         return cls(**coerced)
+
+
+# Fields that exist only for the elasticity path. Excluded from the legacy projection.
+PRICE_FIELDS: tuple[str, ...] = (
+    "elasticity_enabled", "price_position", "comp_position_noise", "comp_position_range",
+    "reference_dow_month_damp", "pricing_forecast_sigma",
+    "price_elasticity_ref_far", "price_elasticity_ref_near", "price_elasticity_ref_tau",
+    "purchase_shape",
+    "price_elasticity_comp_far", "price_elasticity_comp_near", "price_elasticity_comp_tau",
+    "comp_log_response_scale",
+    "comp_market_phi", "comp_market_sigma", "comp_set_booking_phi", "comp_set_booking_sigma",
+    "comp_stay_phi", "comp_stay_sigma",
+)
+
+# Bumped on any change to stream purpose ids, key structure, or which draw uses which stream.
+# Generator semantics that no GeneratorConstants field captures, so it goes into the enabled hash.
+# The registry itself lives in `streams.py`; the version lives here so hashing needs no import.
+STREAM_LAYOUT_VERSION = 1
+PRICE_SCHEMA_VERSION = "price-v1"
+
+
+def _validate_price_constants(c: GeneratorConstants) -> None:
+    def need(ok: bool, what: str) -> None:
+        if not ok:
+            raise ValueError(f"invalid elasticity constants: {what}")
+
+    a = c.purchase_shape
+    need(a > 1.0, "purchase_shape must be > 1")
+    for name in ("price_elasticity_ref_far", "price_elasticity_ref_near"):
+        b = getattr(c, name)
+        need(0.0 < b < a, f"{name} must lie in (0, purchase_shape)")
+    for name in ("price_elasticity_comp_far", "price_elasticity_comp_near"):
+        need(getattr(c, name) >= 0.0, f"{name} must be >= 0")
+    for name in ("price_elasticity_ref_tau", "price_elasticity_comp_tau",
+                 "comp_log_response_scale"):
+        need(getattr(c, name) > 0.0, f"{name} must be > 0")
+    for name in ("comp_market", "comp_set_booking", "comp_stay"):
+        need(abs(getattr(c, f"{name}_phi")) < 1.0, f"|{name}_phi| must be < 1")
+        need(getattr(c, f"{name}_sigma") >= 0.0, f"{name}_sigma must be >= 0")
+    need(c.pricing_forecast_sigma >= 0.0, "pricing_forecast_sigma must be >= 0")
+    need(c.comp_position_noise >= 0.0, "comp_position_noise must be >= 0")
+    for name in ("price_position", "comp_position_range"):
+        lo, hi = getattr(c, name)
+        need(0.0 < lo <= hi, f"{name} must be a positive (lo, hi)")
+    need(0.0 <= c.reference_dow_month_damp, "reference_dow_month_damp must be >= 0")
+
+
+def constants_snapshot(constants: GeneratorConstants) -> dict:
+    """The serialisable view of the constants, projected to the legacy field set when disabled.
+
+    A disabled run must write the same `config.json` and hash it did before the elasticity fields
+    existed; adding defaulted dataclass fields would otherwise change both.
+    """
+    snap = {f.name: getattr(constants, f.name) for f in fields(constants)}
+    if not constants.elasticity_enabled:
+        for name in PRICE_FIELDS:
+            snap.pop(name)
+    return snap
 
 
 def _canonical(obj) -> object:
@@ -274,17 +366,22 @@ def _canonical(obj) -> object:
 
 
 def generator_hash(constants: GeneratorConstants) -> str:
-    """12-hex digest over ARCHETYPES + COMPONENTS + BASE_MIX + DTA_BUCKETS + constants."""
-    payload = json.dumps(
-        _canonical({
-            "archetypes": ARCHETYPES,
-            "components": COMPONENTS,
-            "base_mix": BASE_MIX,
-            "dta_buckets": DTA_BUCKETS,
-            "constants": constants,
-        }),
-        sort_keys=True,
-    )
+    """12-hex digest over ARCHETYPES + COMPONENTS + BASE_MIX + DTA_BUCKETS + constants.
+
+    Disabled: the legacy constant set only, so pre-elasticity hashes are reproduced. Enabled: every
+    price field plus the stream layout and output schema versions.
+    """
+    content = {
+        "archetypes": ARCHETYPES,
+        "components": COMPONENTS,
+        "base_mix": BASE_MIX,
+        "dta_buckets": DTA_BUCKETS,
+        "constants": constants_snapshot(constants),
+    }
+    if constants.elasticity_enabled:
+        content["stream_layout_version"] = STREAM_LAYOUT_VERSION
+        content["price_schema_version"] = PRICE_SCHEMA_VERSION
+    payload = json.dumps(_canonical(content), sort_keys=True)
     return hashlib.sha256(payload.encode()).hexdigest()[:12]
 
 

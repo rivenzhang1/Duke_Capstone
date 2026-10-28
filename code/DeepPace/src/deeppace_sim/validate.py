@@ -20,6 +20,7 @@ Public surface:
     ValidationReport (dataclass)
     validate_dataset(ds) -> ValidationReport
     anchors(ds) -> ValidationReport
+    validate_prices(ds) -> ValidationReport   (elasticity datasets; skipped otherwise)
 """
 
 from __future__ import annotations
@@ -301,4 +302,83 @@ def anchors(ds: LoadedDataset) -> ValidationReport:
         "stays are single-night by construction, against a real median LOS of 3 nights. The "
         "coupling between adjacent arrival dates that a real surface has is absent."
     )
+    return report
+
+
+# Columns that are latent or terminal on an elasticity dataset and must never be model input.
+_PRICE_LATENT_COLUMNS = (
+    "adr", "realized_adr", "final_net_room_revenue", "elasticity_mult", "m_own", "m_comp",
+    "comp_index", "own_anchor", "comp_anchor", "threshold", "policy_mult", "occ_price_forecast",
+)
+# Plausibility band for P*/own_anchor — design §4.3/§8.3. A diagnostic, not a gate.
+Q_BAND = (0.8, 1.2)
+
+
+def validate_prices(ds: LoadedDataset) -> ValidationReport:
+    """Elasticity datasets: revenue identities, schema leakage, and the near-optimal diagnostic.
+
+    Spec: docs/price-elasticity-design-v3.md §8. Identities and leakage are hard checks; the
+    `P*/own_anchor` distribution and the competitor-response mean are reported, not gated.
+    """
+    report = ValidationReport(name="prices", tier="T0")
+    if not ds.priced:
+        report.skipped["prices"] = "not an elasticity dataset"
+        return report
+    ob, gt = ds.on_books, ds.ground_truth
+    key = ["property_id", "stay_date"]
+
+    pos = ob["otb"] > 0
+    report.checks["P1_net_revenue_equals_adr_times_otb"] = bool(np.allclose(
+        (ob.loc[pos, "booked_adr"] * ob.loc[pos, "otb"]).to_numpy(),
+        ob.loc[pos, "net_room_revenue"].to_numpy(), rtol=1e-9, atol=1e-6,
+    ))
+    report.checks["P2_adr_null_iff_no_rooms"] = bool(
+        (ob["booked_adr"].isna() == ~pos).all()
+        and np.allclose(ob.loc[~pos, "net_room_revenue"], 0.0, atol=1e-6)
+    )
+    report.checks["P3_prices_positive"] = bool(
+        (ob["price_offer"] > 0).all() and (ob["comp_price"] > 0).all()
+    )
+    final = ob.loc[ob["dta"] == 0].set_index(key).reindex(gt.set_index(key).index)
+    g = gt.set_index(key)
+    sold = final["otb"] > 0
+    report.checks["P4_realized_adr_reconciles"] = bool(np.allclose(
+        (g.loc[sold, "realized_adr"] * final.loc[sold, "otb"]).to_numpy(),
+        g.loc[sold, "final_net_room_revenue"].to_numpy(), rtol=1e-9, atol=1e-6,
+    ) and g.loc[~sold, "realized_adr"].isna().all())
+    report.checks["P5_terminal_equals_dta0_snapshot"] = bool(np.allclose(
+        final["net_room_revenue"].to_numpy(), g["final_net_room_revenue"].to_numpy(), atol=1e-6
+    ))
+
+    leaked = [col for col in _PRICE_LATENT_COLUMNS if col in ob.columns]
+    report.checks["P6_no_latent_columns_on_books"] = not leaked
+    if leaked:
+        report.notes["P6_leaked"] = ", ".join(leaked)
+    if ds.event_calendar is not None:
+        report.checks["P7_event_calendar_sanitised"] = "event_mult" not in ds.event_calendar.columns
+
+    pt = ds.price_truth
+    if pt is None:
+        report.skipped["P8_q_distribution"] = "no price_truth.parquet"
+        return report
+    constants = GeneratorConstants.from_snapshot(ds.config.get("constants") or {})
+    a = constants.purchase_shape
+    q = (pt["threshold"] / (a - 1.0) ** (1.0 / a)) / pt["own_anchor"]
+    beta_eff = a * (pt["own_anchor"] / pt["threshold"]) ** a
+    beta_eff = beta_eff / (1.0 + (pt["own_anchor"] / pt["threshold"]) ** a)
+    for name, s in (("q", q), ("beta_effective", beta_eff)):
+        report.measurements[f"P8_{name}_median"] = float(s.median())
+        report.measurements[f"P8_{name}_p10"] = float(s.quantile(0.10))
+        report.measurements[f"P8_{name}_p90"] = float(s.quantile(0.90))
+    report.measurements["P8_q_share_outside_band"] = float(
+        ((q < Q_BAND[0]) | (q > Q_BAND[1])).mean()
+    )
+    report.notes["P8_q"] = (
+        f"q = P*/own_anchor, the single-DTA revenue optimum over the ordinary price. Expected near "
+        f"{Q_BAND}; below it on busy dates is fine (capacity opportunity cost), above it on quiet "
+        "dates means the ordinary policy underprices where capacity is slack."
+    )
+    report.measurements["P9_mean_comp_index"] = float(pt["comp_index"].mean())
+    report.measurements["P9_mean_m_comp"] = float(pt["m_comp"].mean())
+    report.measurements["P9_mean_policy_mult"] = float(pt["policy_mult"].mean())
     return report

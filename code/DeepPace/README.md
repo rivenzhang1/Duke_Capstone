@@ -31,3 +31,17 @@ uv sync                    # base: simulator only, no torch
 uv sync --extra net        # + torch and Chronos-2, for Phase II
 uv sync --extra eval       # + lightgbm/sklearn baselines
 ```
+
+## Optional price-demand response
+
+From `code/DeepPace`, generate the price-enabled dataset with:
+
+```bash
+uv run python -m scripts.generate_dataset --elasticity --limit 5 --bucketed-only --validate --out _data/priced
+```
+
+Add `--policy-seed 7` for randomized offered-price interventions. Without
+`--elasticity`, the legacy generator and output schema remain the default.
+Enabled runs include offered and competitor prices, transaction-based room
+revenue, and separate pricing ground truth. See
+[the pricing design](docs/price-elasticity-design-v3.md) for formulas and output contracts.

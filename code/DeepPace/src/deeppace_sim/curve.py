@@ -31,7 +31,10 @@ was 78% of all censored dates. `sold_out` is therefore not the censoring indicat
 Public surface:
     draw_increments(rng, intensity, dispersion) -> np.ndarray
     draw_cancellations(rng, gross, w_group, constants) -> tuple[np.ndarray, np.ndarray]
-    apply_capacity(gross, cancel_origin, cancel_target, capacity, rng, enforced) -> CurveResult
+    apply_capacity(gross, cancel_origin, cancel_target, capacity, rng, enforced, price_offer)
+        -> CurveResult
+    revenue_ledger(curve, price_offer) -> RevenueLedger
+    adr_at_dta(...) — legacy disabled path only: an occupancy transform, not a booked price
 """
 
 from __future__ import annotations
@@ -54,11 +57,55 @@ class CurveResult:
     unconstrained_demand: int  # net of cancellation, ignoring capacity
     turned_away: int
     gross_drawn: int  # rooms demanded before capacity, before cancellation
+    # --- transaction accounting, populated only when `apply_capacity` is given prices ---
+    accepted_by_origin: np.ndarray | None = None  # rooms admitted at each DTA
+    valid_cancel_count_by_event: np.ndarray | None = None  # cancellations of accepted rooms, by DTA
+    valid_cancel_revenue_by_event: np.ndarray | None = None  # their *original* booked price, summed
 
     @property
     def was_censored(self) -> bool:
         """Capacity actually bound. Not the same as `sold_out` — see the module docstring."""
         return self.turned_away > 0
+
+
+@dataclass(frozen=True)
+class RevenueLedger:
+    """Net room revenue on the books, and the ADR it implies, by DTA (post-event snapshots).
+
+    A cancellation removes the price its booking was *made* at, on the DTA it *happens*; a future
+    cancellation never touches an earlier snapshot.
+    """
+
+    gross_booked_revenue_cum: np.ndarray  # accepted bookings x their offer price, before wash
+    valid_cancelled_revenue_cum: np.ndarray
+    net_room_revenue: np.ndarray
+    booked_adr: np.ndarray  # NaN where on-books is zero
+
+    @property
+    def final_net_room_revenue(self) -> float:
+        return float(self.net_room_revenue[0])
+
+    @property
+    def realized_adr(self) -> float:
+        """Terminal booked ADR — stay-date ground truth, never an on-books feature."""
+        return float(self.booked_adr[0])
+
+
+def revenue_ledger(curve: CurveResult, price_offer: np.ndarray) -> RevenueLedger:
+    if curve.accepted_by_origin is None or curve.valid_cancel_revenue_by_event is None:
+        raise ValueError("curve has no transaction accounting: pass price_offer to apply_capacity")
+    gross = np.cumsum((curve.accepted_by_origin * price_offer)[::-1])[::-1]
+    cancelled = np.cumsum(curve.valid_cancel_revenue_by_event[::-1])[::-1]
+    net = gross - cancelled
+    booked_adr = np.divide(
+        net, curve.otb, out=np.full(len(net), np.nan), where=curve.otb > 0
+    )
+    return RevenueLedger(
+        gross_booked_revenue_cum=gross,
+        valid_cancelled_revenue_cum=cancelled,
+        net_room_revenue=net,
+        booked_adr=booked_adr,
+    )
 
 
 def draw_increments(
@@ -123,12 +170,16 @@ def apply_capacity(
     capacity: int,
     rng: np.random.Generator,
     enforced: bool = True,
+    price_offer: np.ndarray | None = None,
 ) -> CurveResult:
     """Walk DTA from the far end inwards, accepting bookings while they fit.
 
     The unconstrained path is computed first and the walk is skipped when it never reaches the
     wall, which is the common case and keeps generation fast. When it does bind, rooms are turned
     away and the cancellations belonging to the rejected share are dropped with them.
+
+    With `price_offer`, the result also carries the transaction accounting `revenue_ledger` needs.
+    That is pure bookkeeping on the same walk: no extra draws, no change to what is accepted.
     """
     k_max = len(gross) - 1
     cancel_all = np.bincount(cancel_target, minlength=k_max + 1)[: k_max + 1]
@@ -138,6 +189,15 @@ def apply_capacity(
     unconstrained_final = int(gross.sum() - len(cancel_target))
 
     if not enforced or unconstrained_path.max(initial=0) <= capacity:
+        accounting = {}
+        if price_offer is not None:
+            accounting = dict(
+                accepted_by_origin=gross.copy(),
+                valid_cancel_count_by_event=cancel_all,
+                valid_cancel_revenue_by_event=np.bincount(
+                    cancel_target, weights=price_offer[cancel_origin], minlength=k_max + 1
+                )[: k_max + 1],
+            )
         return CurveResult(
             otb=unconstrained_path,
             gross_cum=np.cumsum(gross[::-1])[::-1],
@@ -146,6 +206,7 @@ def apply_capacity(
             unconstrained_demand=unconstrained_final,
             turned_away=0,
             gross_drawn=int(gross.sum()),
+            **accounting,
         )
 
     by_origin = [np.zeros(0, dtype=np.int64)] * (k_max + 1)
@@ -160,6 +221,7 @@ def apply_capacity(
     accepted = np.zeros(k_max + 1, dtype=np.int64)
     cancelled = np.zeros(k_max + 1, dtype=np.int64)
     pending = np.zeros(k_max + 1, dtype=np.int64)
+    pending_revenue = np.zeros(k_max + 1) if price_offer is not None else None
     on_books = 0
     turned_away = 0
 
@@ -177,10 +239,20 @@ def apply_capacity(
                 keep = targets if take == want else targets[rng.random(len(targets)) < take / want]
                 if len(keep):
                     np.add.at(pending, keep, 1)
+                    if pending_revenue is not None:
+                        # the room leaves at its event DTA carrying the price it was booked at
+                        np.add.at(pending_revenue, keep, price_offer[k])
         if pending[k]:
             cancelled[k] = pending[k]
             on_books -= int(pending[k])
 
+    accounting = {}
+    if pending_revenue is not None:
+        accounting = dict(
+            accepted_by_origin=accepted,
+            valid_cancel_count_by_event=cancelled,
+            valid_cancel_revenue_by_event=pending_revenue,
+        )
     return CurveResult(
         otb=np.cumsum((accepted - cancelled)[::-1])[::-1],
         gross_cum=np.cumsum(accepted[::-1])[::-1],
@@ -189,6 +261,7 @@ def apply_capacity(
         unconstrained_demand=unconstrained_final,
         turned_away=int(turned_away),
         gross_drawn=int(gross.sum()),
+        **accounting,
     )
 
 
@@ -203,6 +276,9 @@ def adr_at_dta(
     Causally *downstream* of demand, deliberately. A naive regression learns "high rate implies
     high demand"; the dataset is built to punish exactly that. Elasticity is zero, so this tests
     endogeneity resistance, not pricing.
+
+    Written only by the disabled (legacy) path. It is an occupancy transform, not a price anyone
+    paid: elasticity-enabled datasets carry `price_offer` and transaction-based `booked_adr`.
     """
     c = constants
     k = np.arange(len(otb))
