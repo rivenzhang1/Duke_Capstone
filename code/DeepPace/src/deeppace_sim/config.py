@@ -213,6 +213,37 @@ class GeneratorConstants:
     # --- capacity ---
     capacity_enforced: bool = True
 
+    # --- room classes (opt-in) — low/high price tiers sharing one property ---
+    # Every field from here down is in ROOM_CLASS_FIELDS: dropped from the hash and the
+    # snapshot while `n_room_classes <= 1`, exactly like PRICE_FIELDS below. n_room_classes=1
+    # reproduces the single-class generator byte-for-byte, including its hash.
+    n_room_classes: int = 1
+    """1 keeps the original single-class generator untouched. 2 adds a low/high split."""
+    class_capacity_split: tuple[float, float] = (0.875, 0.125)
+    """(low, high) fraction of a property's total capacity. Must sum to 1.0."""
+    class_adr_mult: tuple[float, float] = (0.82, 1.30)
+    """(low, high) multiplier on the property's sampled base_adr, giving each class its own rate."""
+    class_base_demand_mult: tuple[float, float] = (1.0, 1.0)
+    """(low, high) multiplier on archetype base_demand, applied per class via demand_intensity."""
+    class_dow_low: tuple[float, ...] | None = None
+    """Optional day-of-week curve override for the low class. None reuses the archetype's `dow`."""
+    class_dow_high: tuple[float, ...] | None = None
+    """Optional day-of-week curve override for the high class. None reuses the archetype's `dow`."""
+    upgrade_enabled: bool = True
+    """When True, low-class demand turned away spills into unsold high-class capacity."""
+    upgrade_intensity: float = 0.5
+    """Fraction of a date's rejected low-class demand that attempts to upgrade into high class."""
+    upgrade_at_low_price: bool = True
+    """Upgraded rooms are credited at the low class's price (the guest's original rate), not high's."""
+    class_elasticity_mult: tuple[float, float] = (1.0, 1.0)
+    """(low, high) multiplier on `reference_beta` when both two-class and elasticity are enabled."""
+    cross_elasticity_low_from_high: float = 0.15
+    """Gamma_LH >= 0: sensitivity of low-class demand to log price-spread deviation (buy-down/up)."""
+    cross_elasticity_high_from_low: float = 0.45
+    """Gamma_HL >= 0: sensitivity of high-class demand to log price-spread deviation (buy-up/down)."""
+    cross_log_response_scale: float = 0.40
+    """`b_cross > 0`: tanh saturation scale on log relative spread; cross response is bounded."""
+
     # --- cancellations ---
     expected_wash: float = 0.24
     """Planning-time wash assumption, used only to turn `lam` into expected *net* occupancy.
@@ -271,8 +302,14 @@ class GeneratorConstants:
     """All three competitor sigmas at 0.0 is the explicit neutral-market override (index == 1)."""
 
     def __post_init__(self) -> None:
+        if self.n_room_classes not in (1, 2):
+            raise ValueError(
+                f"invalid room-class constants: only n_room_classes in {{1, 2}} is supported, got {self.n_room_classes}"
+            )
         if self.elasticity_enabled:
             _validate_price_constants(self)
+        if self.n_room_classes > 1:
+            _validate_room_class_constants(self)
 
     @classmethod
     def from_snapshot(cls, snapshot: dict) -> GeneratorConstants:
@@ -303,11 +340,66 @@ PRICE_FIELDS: tuple[str, ...] = (
     "comp_stay_phi", "comp_stay_sigma",
 )
 
+# Fields that exist only for the two-class path. Excluded from the legacy (n_room_classes<=1)
+# snapshot/hash, exactly like PRICE_FIELDS above, so a single-class run is unaffected byte-for-byte.
+ROOM_CLASS_FIELDS: tuple[str, ...] = (
+    "n_room_classes", "class_capacity_split", "class_adr_mult", "class_base_demand_mult",
+    "class_dow_low", "class_dow_high",
+    "upgrade_enabled", "upgrade_intensity", "upgrade_at_low_price",
+    "class_elasticity_mult",
+    "cross_elasticity_low_from_high", "cross_elasticity_high_from_low",
+    "cross_log_response_scale",
+)
+
 # Bumped on any change to stream purpose ids, key structure, or which draw uses which stream.
 # Generator semantics that no GeneratorConstants field captures, so it goes into the enabled hash.
 # The registry itself lives in `streams.py`; the version lives here so hashing needs no import.
 STREAM_LAYOUT_VERSION = 1
 PRICE_SCHEMA_VERSION = "price-v1"
+ROOM_CLASS_SCHEMA_VERSION = "room-class-v3"
+
+
+def _validate_room_class_constants(c: GeneratorConstants) -> None:
+    def need(ok: bool, what: str) -> None:
+        if not ok:
+            raise ValueError(f"invalid room-class constants: {what}")
+
+    need(c.n_room_classes == 2, "only n_room_classes in {1, 2} is supported")
+    need(len(c.class_capacity_split) == 2, "class_capacity_split must have length 2")
+    lo, hi = c.class_capacity_split
+    need(lo > 0.0 and hi > 0.0, "class_capacity_split entries must be > 0")
+    need(abs(lo + hi - 1.0) < 1e-9, "class_capacity_split must sum to 1.0")
+    need(
+        len(c.class_adr_mult) == 2 and c.class_adr_mult[0] > 0.0 and c.class_adr_mult[1] > 0.0,
+        "class_adr_mult must be two values > 0",
+    )
+    need(
+        len(c.class_base_demand_mult) == 2
+        and c.class_base_demand_mult[0] > 0.0
+        and c.class_base_demand_mult[1] > 0.0,
+        "class_base_demand_mult must be two values > 0",
+    )
+    for dow_name in ("class_dow_low", "class_dow_high"):
+        dow = getattr(c, dow_name)
+        if dow is not None:
+            need(len(dow) == 7, f"{dow_name} must have length 7")
+            need(all(x > 0.0 for x in dow), f"{dow_name} entries must be > 0")
+    need(0.0 <= c.upgrade_intensity <= 1.0, "upgrade_intensity must be in [0, 1]")
+    need(
+        len(c.class_elasticity_mult) == 2
+        and c.class_elasticity_mult[0] > 0.0
+        and c.class_elasticity_mult[1] > 0.0,
+        "class_elasticity_mult must be two values > 0",
+    )
+    need(c.cross_elasticity_low_from_high >= 0.0, "cross_elasticity_low_from_high must be >= 0")
+    need(c.cross_elasticity_high_from_low >= 0.0, "cross_elasticity_high_from_low must be >= 0")
+    need(c.cross_log_response_scale > 0.0, "cross_log_response_scale must be > 0")
+    if c.elasticity_enabled:
+        a = c.purchase_shape
+        for mult in c.class_elasticity_mult:
+            for name in ("price_elasticity_ref_far", "price_elasticity_ref_near"):
+                b = getattr(c, name) * mult
+                need(0.0 < b < a, f"{name} * class_elasticity_mult must lie in (0, purchase_shape)")
 
 
 def _validate_price_constants(c: GeneratorConstants) -> None:
@@ -339,12 +431,15 @@ def _validate_price_constants(c: GeneratorConstants) -> None:
 def constants_snapshot(constants: GeneratorConstants) -> dict:
     """The serialisable view of the constants, projected to the legacy field set when disabled.
 
-    A disabled run must write the same `config.json` and hash it did before the elasticity fields
-    existed; adding defaulted dataclass fields would otherwise change both.
+    A disabled run must write the same `config.json` and hash it did before the elasticity (or
+    room-class) fields existed; adding defaulted dataclass fields would otherwise change both.
     """
     snap = {f.name: getattr(constants, f.name) for f in fields(constants)}
     if not constants.elasticity_enabled:
         for name in PRICE_FIELDS:
+            snap.pop(name)
+    if constants.n_room_classes <= 1:
+        for name in ROOM_CLASS_FIELDS:
             snap.pop(name)
     return snap
 
@@ -381,6 +476,8 @@ def generator_hash(constants: GeneratorConstants) -> str:
     if constants.elasticity_enabled:
         content["stream_layout_version"] = STREAM_LAYOUT_VERSION
         content["price_schema_version"] = PRICE_SCHEMA_VERSION
+    if constants.n_room_classes > 1:
+        content["room_class_schema_version"] = ROOM_CLASS_SCHEMA_VERSION
     payload = json.dumps(_canonical(content), sort_keys=True)
     return hashlib.sha256(payload.encode()).hexdigest()[:12]
 

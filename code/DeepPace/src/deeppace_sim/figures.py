@@ -317,3 +317,138 @@ def fig_shock_field(out_path: Path, k_max: int = 365, seed: int = 7) -> Figure:
             f"shock_sigma {c.shock_sigma} sets the size, shock_corr_len {c.shock_corr_len:.0f} d "
             "sets how much of it a partial curve reveals", top=0.86)
     return _save(fig, out_path, "The shock field and the composition into an intensity.")
+
+
+def fig_cross_price_response(out_path: Path, constants=None) -> Figure:
+    """Cross-class substitution sensitivity versus relative price spread."""
+    from .price import cross_class_response
+    c = constants or GeneratorConstants(n_room_classes=2)
+    spread = np.geomspace(0.25, 4.0, 201)
+    low, high = cross_class_response(1.0, spread, 1.0, 1.0,
+        c.cross_elasticity_low_from_high, c.cross_elasticity_high_from_low,
+        c.cross_log_response_scale)
+    plt = _style()
+    fig, ax = plt.subplots(figsize=(8, 4.5))
+    ax.plot(spread, low, label="Low class", color=BLUE)
+    ax.plot(spread, high, label="High class", color=ORANGE)
+    ax.axhline(1, color=AXIS)
+    ax.axvline(1, color=AXIS)
+    ax.set(xscale="log", xlabel="Relative high/low price spread", ylabel="Cross-price multiplier")
+    ax.legend()
+    _header(fig, "Cross-class demand response", "Relative to the ordinary price spread.")
+    return _save(fig, out_path, "Cross-price substitution response.")
+
+
+def fig_class_booking_curves(ds, out_path: Path) -> Figure:
+    """Portfolio class comparisons, based on actual capacity and ledger data."""
+    if not ds.is_two_class:
+        raise ValueError("requires a two-class dataset")
+    plt = _style()
+    fig, axes = plt.subplots(2, 2, figsize=(10, 7))
+    for cls, color in (("low", BLUE), ("high", ORANGE)):
+        view = ds.for_class(cls)
+        by = view.on_books.groupby("dta").mean(numeric_only=True)
+        axes[0, 0].plot(by.index, by.occ, label=cls, color=color)
+        axes[0, 1].plot(by.index, by.gross_cum, label=cls, color=color)
+        axes[1, 0].plot(by.index, by.cancel_cum, label=cls, color=color)
+        measure = "net_room_revenue" if ds.priced else "adr"
+        axes[1, 1].plot(by.index, by[measure], label=cls, color=color)
+    for ax, title in zip(axes.flat, ("Occupancy", "Accepted bookings", "Cancellations",
+                                     "Net revenue" if ds.priced else "Legacy ADR")):
+        ax.set_title(title)
+        ax.set_xlabel("DTA")
+        ax.invert_xaxis()
+        ax.legend()
+    _header(fig, "Two-class booking curves", "Means per property and stay date.")
+    return _save(fig, out_path, "Low/high class booking curves.")
+
+
+def fig_class_demand_profiles(out_path: Path, constants=None, archetype="urban_business") -> Figure:
+    """Class-specific demand and normalized pace for the configured weekday overrides."""
+    from dataclasses import replace
+    c = constants or GeneratorConstants(n_room_classes=2)
+    a = ARCHETYPES[archetype]
+    plt = _style()
+    fig, axes = plt.subplots(1, 2, figsize=(9, 4))
+    k = np.arange(366)
+    d = date(2024, 1, 1)
+    for i, (cls, color) in enumerate((("low", BLUE), ("high", ORANGE))):
+        ac = replace(a, dow=(c.class_dow_low, c.class_dow_high)[i] or a.dow,
+                     base_demand=a.base_demand * c.class_base_demand_mult[i])
+        axes[0].plot(range(7), np.asarray(ac.dow) * ac.base_demand, label=cls, color=color)
+        occ = float(np.clip(ac.base_demand * (1-c.expected_wash), 0, 1.3))
+        weights = mixture_weights(d, occ, False, respond=c.mixture_response)
+        axes[1].plot(k, pace_shape(k, weights, occ, c.kappa), label=cls, color=color)
+    axes[0].set(xticks=range(7), xticklabels=("Mon","Tue","Wed","Thu","Fri","Sat","Sun"),
+                ylabel="Demand per room (weekday factor)", title="Class weekday profiles")
+    axes[1].set(xlabel="DTA", ylabel="Booking probability", title="Class pace profiles")
+    axes[1].invert_xaxis()
+    for ax in axes:
+        ax.legend()
+    _header(fig, "Two-class demand and pace", archetype)
+    return _save(fig, out_path, "Configured class weekday demand and booking pace.")
+
+
+def fig_upgrade_diagnostics(ds, out_path: Path) -> Figure:
+    """Upgrades accepted/cancelled and gross credit/refunds by booking DTA."""
+    if not ds.is_two_class:
+        raise ValueError("requires a two-class dataset")
+    u = ds.upgrades.groupby("dta").sum(numeric_only=True)
+    plt = _style()
+    fig, axes = plt.subplots(1, 2, figsize=(9, 4))
+    for ax, cols in zip(axes, (("upgraded_rooms", "cancelled_upgrades"),
+                              ("upgrade_revenue", "cancelled_upgrade_revenue"))):
+        for col, color in zip(cols, (BLUE, ORANGE)):
+            ax.plot(u.index, u[col], label=col.replace("_", " "), color=color)
+        ax.set_xlabel("DTA")
+        ax.invert_xaxis()
+        ax.legend()
+    _header(fig, "Room upgrades", "Portfolio-wide booking and cancellation events; gross credit and refunds.")
+    return _save(fig, out_path, "Upgrade flow and credit diagnostics.")
+
+
+def fig_cross_price_heatmap(out_path: Path, constants=None) -> Figure:
+    """Cross-response factors for pairs of relative class offers."""
+    from .price import cross_class_response
+    c = constants or GeneratorConstants(n_room_classes=2)
+    multipliers = np.linspace(.5, 2, 100)
+    low, high = np.meshgrid(multipliers, multipliers)
+    responses = cross_class_response(low, high, 1., 1.,
+        c.cross_elasticity_low_from_high, c.cross_elasticity_high_from_low,
+        c.cross_log_response_scale)
+    plt = _style()
+    fig, axes = plt.subplots(1, 2, figsize=(9, 4))
+    limit = max(abs(np.asarray(responses) - 1).max(), .01)
+    for ax, response, title in zip(axes, responses, ("Low demand", "High demand")):
+        im = ax.imshow(response, origin="lower", extent=[.5, 2, .5, 2],
+                       cmap="RdBu", vmin=1-limit, vmax=1+limit, aspect="auto")
+        ax.plot([.5, 2], [.5, 2], color=INK, ls="--", lw=1)
+        ax.set(xlabel="Low offer / anchor", ylabel="High offer / anchor", title=title)
+        fig.colorbar(im, ax=ax, label="Cross multiplier")
+    _header(fig, "Cross-price substitution", "Other demand multipliers held fixed; dashed line is neutral.")
+    return _save(fig, out_path, "Low/high cross-price response heatmaps.")
+
+
+def fig_class_pricing(ds, out_path: Path) -> Figure:
+    """Observed offers, booked ADR and revenue for each class."""
+    if not ds.is_two_class or not ds.priced:
+        raise ValueError("requires a priced two-class dataset")
+    plt = _style()
+    fig, axes = plt.subplots(1, 2, figsize=(10, 4))
+    for cls, color in (("low", BLUE), ("high", ORANGE)):
+        ob = ds.for_class(cls).on_books
+        grouped = ob.groupby("dta")
+        offered = grouped.price_offer.mean()
+        adr = grouped.net_room_revenue.sum() / grouped.otb.sum().replace(0, np.nan)
+        axes[0].plot(offered.index, offered, label=f"{cls} offer", color=color)
+        axes[0].plot(adr.index, adr, label=f"{cls} booked ADR", color=color, ls="--")
+        revenue = grouped.net_room_revenue.sum()
+        axes[1].plot(revenue.index, revenue, label=cls, color=color)
+    for ax in axes:
+        ax.set_xlabel("DTA")
+        ax.invert_xaxis()
+        ax.legend()
+    axes[0].set_ylabel("Rate")
+    axes[1].set_ylabel("Total net room revenue")
+    _header(fig, "Class pricing and revenue", "Portfolio mean offers, room-weighted booked ADR and total net revenue.")
+    return _save(fig, out_path, "Class pricing and revenue.")

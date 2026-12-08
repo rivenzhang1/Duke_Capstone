@@ -62,6 +62,18 @@ def _cell_lift(inc: pd.DataFrame) -> pd.Series:
     return inc["gross_inc"] / baseline.replace(0, np.nan)
 
 
+
+from functools import wraps
+
+def _class_figure(fn):
+    @wraps(fn)
+    def wrapped(ds, *args, room_class=None, **kwargs):
+        if room_class is not None:
+            ds = ds.for_class(room_class)
+        return fn(ds, *args, **kwargs)
+    return wrapped
+
+@_class_figure
 def fig_calendar_effects(ds: LoadedDataset, out_path: Path, top_n: int = 15) -> Figure:
     """Three views of the same diagonal claim, all read off the surface with no ground truth.
 
@@ -162,10 +174,10 @@ def fig_calendar_effects(ds: LoadedDataset, out_path: Path, top_n: int = 15) -> 
 
     _header(
         fig, "Calendar effects live on the booking-date diagonal",
-        f"{ds.root.name}: DOW ripple {peak_trough:.2f}x peak/trough; the "
+        f"{ds.root.name}{' / ' + ds.room_class if ds.room_class else ''}: DOW ripple {peak_trough:.2f}x peak/trough; the "
         f"{cluster_start:%Y-%m-%d} cluster traces a clean diagonal, invisible to any "
         "per-(arrival_date, DTA) feature — both recovered with no calendar file read",
         top=0.90,
     )
-    return _save(fig, out_path, f"Calendar effects on {ds.root.name}: DOW ripple, blind "
+    return _save(fig, out_path, f"Calendar effects on {ds.root.name}{' / ' + ds.room_class if ds.room_class else ''}: DOW ripple, blind "
                  "booking-date residual, and the recovered diagonal.")

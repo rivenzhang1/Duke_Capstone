@@ -80,3 +80,24 @@ class DayStreams:
     @classmethod
     def keyed(cls, seed: int, property_id: int, d: date) -> DayStreams:
         return cls(*(day_stream(seed, p, property_id, d) for p in _DAY_PURPOSES))
+
+    @classmethod
+    def keyed_class(cls, seed: int, property_id: int, d: date, class_id: int) -> DayStreams:
+        """Per-class keyed streams. `class_id == 0` matches `keyed()` byte-for-byte."""
+        if class_id == 0:
+            return cls.keyed(seed, property_id, d)
+        return cls(*(keyed_stream(seed, p, property_id, d.toordinal(), class_id) for p in _DAY_PURPOSES))
+
+
+def room_class_stream(seed: int, property_id: int, class_id: int) -> np.random.Generator:
+    """One deterministic, independent RNG per (seed, property, class) — the high-class legacy rng.
+
+    Used only by the two-class path (`GeneratorConstants.n_room_classes == 2`) to give the high
+    class its own booking/cancellation/capacity-tiebreak randomness in *legacy* (non-keyed) mode,
+    where the low class keeps using the property's existing sequential stream unchanged. Spawned
+    from a dedicated branch (`spawn_key=(9000, property_id, class_id)`) so it can never collide
+    with the legacy `SeedSequence(seed).spawn(n)` per-property children (keys `(i,)`) or with any
+    `PURPOSE` id above.
+    """
+    ss = np.random.SeedSequence(entropy=seed, spawn_key=(9000, property_id, class_id))
+    return np.random.default_rng(ss)

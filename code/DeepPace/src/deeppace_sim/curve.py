@@ -33,12 +33,15 @@ Public surface:
     draw_cancellations(rng, gross, w_group, constants) -> tuple[np.ndarray, np.ndarray]
     apply_capacity(gross, cancel_origin, cancel_target, capacity, rng, enforced, price_offer)
         -> CurveResult
+    apply_capacity_two_class(...) -> (CurveResult, CurveResult, UpgradeResult | None)
+        coupled per-DTA capacity walk for two room classes, with low -> high upgrades
     revenue_ledger(curve, price_offer) -> RevenueLedger
     adr_at_dta(...) — legacy disabled path only: an occupancy transform, not a booked price
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -61,6 +64,7 @@ class CurveResult:
     accepted_by_origin: np.ndarray | None = None  # rooms admitted at each DTA
     valid_cancel_count_by_event: np.ndarray | None = None  # cancellations of accepted rooms, by DTA
     valid_cancel_revenue_by_event: np.ndarray | None = None  # their *original* booked price, summed
+    accepted_revenue_by_origin: np.ndarray | None = None  # optional override when rooms at same DTA carry mixed prices (e.g. upgrades)
 
     @property
     def was_censored(self) -> bool:
@@ -94,7 +98,12 @@ class RevenueLedger:
 def revenue_ledger(curve: CurveResult, price_offer: np.ndarray) -> RevenueLedger:
     if curve.accepted_by_origin is None or curve.valid_cancel_revenue_by_event is None:
         raise ValueError("curve has no transaction accounting: pass price_offer to apply_capacity")
-    gross = np.cumsum((curve.accepted_by_origin * price_offer)[::-1])[::-1]
+    gross_origin = (
+        curve.accepted_revenue_by_origin
+        if curve.accepted_revenue_by_origin is not None
+        else curve.accepted_by_origin * price_offer
+    )
+    gross = np.cumsum(gross_origin[::-1])[::-1]
     cancelled = np.cumsum(curve.valid_cancel_revenue_by_event[::-1])[::-1]
     net = gross - cancelled
     booked_adr = np.divide(
@@ -285,3 +294,243 @@ def adr_at_dta(
     ladder = c.adr_ladder_base + c.adr_ladder_amp * (otb / capacity) ** c.adr_ladder_exp
     close_in = 1.0 + c.adr_closein_amp * np.exp(-k / c.adr_closein_tau)
     return base_adr * ladder * close_in
+
+
+@dataclass(frozen=True)
+class UpgradeResult:
+    """Summary of low -> high room-class upgrades applied during a coupled per-DTA capacity walk.
+
+    Populated by `apply_capacity_two_class`, which upgrades rejected low-class demand into unsold
+    high-class capacity *at the DTA it is rejected*, so upgraded rooms participate in high's own
+    OTB curve and can cancel like any other high-class booking.
+    """
+
+    upgraded_rooms: int
+    """Total room-nights moved from low's turned_away into high's rooms_sold, summed over DTA."""
+    upgrade_revenue: float
+    """upgraded_rooms * the price they are credited at (low price, unless configured otherwise)."""
+    high_rooms_sold: int
+    by_dta: np.ndarray | None = None
+    revenue_by_dta: np.ndarray | None = None
+    cancelled_by_dta: np.ndarray | None = None
+    cancelled_revenue_by_dta: np.ndarray | None = None
+    """high.rooms_sold including upgrades, capped at high capacity."""
+
+
+def _group_cancellations_by_origin(
+    cancel_origin: np.ndarray, cancel_target: np.ndarray, k_max: int
+) -> list[np.ndarray]:
+    by_origin = [np.zeros(0, dtype=np.int64)] * (k_max + 1)
+    if len(cancel_origin):
+        order = np.argsort(cancel_origin, kind="stable")
+        origins_sorted = cancel_origin[order]
+        targets_sorted = cancel_target[order]
+        bounds = np.searchsorted(origins_sorted, np.arange(k_max + 2))
+        for k in range(k_max + 1):
+            by_origin[k] = targets_sorted[bounds[k] : bounds[k + 1]]
+    return by_origin
+
+
+def apply_capacity_two_class(
+    gross_low: np.ndarray,
+    cancel_origin_low: np.ndarray,
+    cancel_target_low: np.ndarray,
+    capacity_low: int,
+    rng_low: np.random.Generator,
+    gross_high: np.ndarray,
+    cancel_origin_high: np.ndarray,
+    cancel_target_high: np.ndarray,
+    capacity_high: int,
+    rng_high: np.random.Generator,
+    enforced: bool = True,
+    upgrade_enabled: bool = True,
+    upgrade_intensity: float = 0.5,
+    upgrade_at_low_price: bool = True,
+    price_offer_low: np.ndarray | None = None,
+    price_offer_high: np.ndarray | None = None,
+    static_price_low: float = 0.0,
+    static_price_high: float = 0.0,
+) -> tuple[CurveResult, CurveResult, UpgradeResult | None]:
+    """Coupled per-DTA capacity walk for two room classes with per-DTA low -> high upgrades.
+
+    Walking both classes together keeps every accounting identity exact:
+      - Upgraded rooms enter `high`'s OTB at the DTA `k` they are booked and can cancel along
+        with regular bookings, so `otb_low[0] + otb_high[0] == rooms_sold` always holds.
+      - `curve_low.turned_away` is the *net* rejected low demand (after upgrades), so
+        `was_censored == (turned_away > 0)` always holds.
+      - When `price_offer_low`/`price_offer_high` are provided, `curve_high.accepted_revenue_by_origin`
+        and `valid_cancel_revenue_by_event` credit/refund upgraded rooms at their credit price.
+    """
+    k_max = len(gross_low) - 1
+    unconstrained_low = int(gross_low.sum() - len(cancel_target_low))
+    unconstrained_high = int(gross_high.sum() - len(cancel_target_high))
+
+    if not enforced:
+        curve_low = apply_capacity(
+            gross_low, cancel_origin_low, cancel_target_low, capacity_low, rng_low,
+            enforced=False, price_offer=price_offer_low,
+        )
+        curve_high = apply_capacity(
+            gross_high, cancel_origin_high, cancel_target_high, capacity_high, rng_high,
+            enforced=False, price_offer=price_offer_high,
+        )
+        upgrade = (
+            UpgradeResult(upgraded_rooms=0, upgrade_revenue=0.0, high_rooms_sold=curve_high.rooms_sold)
+            if upgrade_enabled
+            else None
+        )
+        return curve_low, curve_high, upgrade
+
+    by_origin_low = _group_cancellations_by_origin(cancel_origin_low, cancel_target_low, k_max)
+    by_origin_high = _group_cancellations_by_origin(cancel_origin_high, cancel_target_high, k_max)
+
+    has_prices = price_offer_low is not None and price_offer_high is not None
+    acc_low = np.zeros(k_max + 1, dtype=np.int64)
+    can_low = np.zeros(k_max + 1, dtype=np.int64)
+    pend_low = np.zeros(k_max + 1, dtype=np.int64)
+    pend_rev_low = np.zeros(k_max + 1) if has_prices else None
+
+    acc_high = np.zeros(k_max + 1, dtype=np.int64)
+    can_high = np.zeros(k_max + 1, dtype=np.int64)
+    pend_high = np.zeros(k_max + 1, dtype=np.int64)
+    acc_rev_high = np.zeros(k_max + 1) if has_prices else None
+    pend_rev_high = np.zeros(k_max + 1) if has_prices else None
+
+    on_books_low = 0
+    on_books_high = 0
+    turned_away_low = 0
+    turned_away_high = 0
+    total_upgraded = 0
+    total_upgrade_rev = 0.0
+    upgrades = np.zeros(k_max + 1, dtype=np.int64)
+    upgrade_rev = np.zeros(k_max + 1)
+    upgrade_can = np.zeros(k_max + 1, dtype=np.int64)
+    upgrade_can_rev = np.zeros(k_max + 1)
+
+    for k in range(k_max, -1, -1):
+        want_low = int(gross_low[k])
+        want_high = int(gross_high[k])
+
+        take_low = min(want_low, max(capacity_low - on_books_low, 0)) if want_low else 0
+        rejected_low = want_low - take_low
+
+        take_high = min(want_high, max(capacity_high - on_books_high, 0)) if want_high else 0
+        turned_away_high += want_high - take_high
+
+        upgraded = 0
+        if upgrade_enabled and rejected_low > 0 and upgrade_intensity > 0.0:
+            avail_high = max(capacity_high - on_books_high - take_high, 0)
+            candidates = int(math.floor(rejected_low * upgrade_intensity))
+            upgraded = min(candidates, avail_high)
+
+        turned_away_low += rejected_low - upgraded
+        total_upgraded += upgraded
+        upgrades[k] = upgraded
+
+        acc_low[k] = take_low
+        on_books_low += take_low
+
+        acc_high[k] = take_high + upgraded
+        on_books_high += take_high + upgraded
+
+        if has_prices:
+            p_lo = float(price_offer_low[k])
+            p_hi = float(price_offer_high[k])
+            credit_p = p_lo if upgrade_at_low_price else p_hi
+            acc_rev_high[k] = take_high * p_hi + upgraded * credit_p
+            total_upgrade_rev += upgraded * credit_p
+        else:
+            credit_p = static_price_low if upgrade_at_low_price else static_price_high
+            total_upgrade_rev += upgraded * credit_p
+
+        upgrade_rev[k] = upgraded * credit_p
+        if want_low:
+            targets_low = by_origin_low[k]
+            if len(targets_low):
+                if take_low == want_low:
+                    keep_low = targets_low
+                    keep_upg = np.zeros(0, dtype=np.int64)
+                else:
+                    # Assign cancelled guests to distinct booking slots without replacement.
+                    slots = rng_low.choice(want_low, size=len(targets_low), replace=False)
+                    keep_low = targets_low[slots < take_low]
+                    keep_upg = targets_low[(slots >= take_low) & (slots < take_low + upgraded)]
+                if len(keep_low):
+                    np.add.at(pend_low, keep_low, 1)
+                    if pend_rev_low is not None:
+                        np.add.at(pend_rev_low, keep_low, float(price_offer_low[k]))
+                if len(keep_upg):
+                    np.add.at(pend_high, keep_upg, 1)
+                    np.add.at(upgrade_can, keep_upg, 1)
+                    np.add.at(upgrade_can_rev, keep_upg, credit_p)
+                    if pend_rev_high is not None:
+                        np.add.at(pend_rev_high, keep_upg, credit_p)
+
+        if want_high:
+            targets_high = by_origin_high[k]
+            if len(targets_high):
+                keep_high = (
+                    targets_high
+                    if take_high == want_high
+                    else targets_high[rng_high.choice(want_high, size=len(targets_high), replace=False) < take_high]
+                )
+                if len(keep_high):
+                    np.add.at(pend_high, keep_high, 1)
+                    if pend_rev_high is not None:
+                        np.add.at(pend_rev_high, keep_high, float(price_offer_high[k]))
+
+        if pend_low[k]:
+            can_low[k] = pend_low[k]
+            on_books_low -= int(pend_low[k])
+        if pend_high[k]:
+            can_high[k] = pend_high[k]
+            on_books_high -= int(pend_high[k])
+
+    acct_low = {}
+    acct_high = {}
+    if has_prices:
+        acct_low = dict(
+            accepted_by_origin=acc_low,
+            valid_cancel_count_by_event=can_low,
+            valid_cancel_revenue_by_event=pend_rev_low,
+        )
+        acct_high = dict(
+            accepted_by_origin=acc_high,
+            valid_cancel_count_by_event=can_high,
+            valid_cancel_revenue_by_event=pend_rev_high,
+            accepted_revenue_by_origin=acc_rev_high,
+        )
+
+    curve_low = CurveResult(
+        otb=np.cumsum((acc_low - can_low)[::-1])[::-1],
+        gross_cum=np.cumsum(acc_low[::-1])[::-1],
+        cancel_cum=np.cumsum(can_low[::-1])[::-1],
+        rooms_sold=int((acc_low - can_low).sum()),
+        unconstrained_demand=unconstrained_low,
+        turned_away=int(turned_away_low),
+        gross_drawn=int(gross_low.sum()),
+        **acct_low,
+    )
+    curve_high = CurveResult(
+        otb=np.cumsum((acc_high - can_high)[::-1])[::-1],
+        gross_cum=np.cumsum(acc_high[::-1])[::-1],
+        cancel_cum=np.cumsum(can_high[::-1])[::-1],
+        rooms_sold=int((acc_high - can_high).sum()),
+        unconstrained_demand=unconstrained_high,
+        turned_away=int(turned_away_high),
+        gross_drawn=int(gross_high.sum()),
+        **acct_high,
+    )
+    upgrade = (
+        UpgradeResult(
+            upgraded_rooms=int(total_upgraded),
+            upgrade_revenue=float(total_upgrade_rev),
+            high_rooms_sold=curve_high.rooms_sold,
+            by_dta=upgrades, revenue_by_dta=upgrade_rev,
+            cancelled_by_dta=upgrade_can, cancelled_revenue_by_dta=upgrade_can_rev,
+        )
+        if upgrade_enabled
+        else None
+    )
+    return curve_low, curve_high, upgrade
+

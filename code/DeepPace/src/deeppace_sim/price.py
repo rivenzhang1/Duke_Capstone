@@ -241,6 +241,34 @@ def competitor_response(comp_index: np.ndarray, gamma: np.ndarray, scale: float)
     return np.exp(gamma * scale * np.tanh(np.log(comp_index) / scale))
 
 
+def cross_class_response(
+    price_low: np.ndarray | float,
+    price_high: np.ndarray | float,
+    anchor_low: np.ndarray | float,
+    anchor_high: np.ndarray | float,
+    gamma_lh: float,
+    gamma_hl: float,
+    scale: float,
+) -> tuple[np.ndarray | float, np.ndarray | float]:
+    """Bounded log-spread cross-price multiplier between low and high room classes.
+
+    Let `r = (price_high / price_low) / (anchor_high / anchor_low)` be the relative spread
+    deviation and `u = scale * tanh(ln(r) / scale)`. Then:
+        m_cross_low  = exp(+gamma_lh * u)
+        m_cross_high = exp(-gamma_hl * u)
+
+    Properties:
+        - Exact neutrality: at anchor prices (`r == 1`), `u == 0` -> `(1.0, 1.0)`.
+        - Buy-up (`r < 1`, narrowed spread): `m_cross_low < 1` and `m_cross_high > 1`.
+        - Buy-down (`r > 1`, widened spread): `m_cross_low > 1` and `m_cross_high < 1`.
+        - Bounded: `u in (-scale, +scale)`, so extreme prices cannot create unbounded demand.
+        - Clean ablation: `gamma_lh == gamma_hl == 0` yields `(1.0, 1.0)`.
+    """
+    r_spread = (price_high / price_low) / (anchor_high / anchor_low)
+    u = scale * np.tanh(np.log(r_spread) / scale)
+    return np.exp(gamma_lh * u), np.exp(-gamma_hl * u)
+
+
 @dataclass(frozen=True)
 class StayDatePricing:
     """One stay date's prices and response, over the full DTA grid.
@@ -278,6 +306,7 @@ def price_stay_date(
     k_grid: np.ndarray,
     competitor: CompetitorPaths,
     policy: PricePolicy | None,
+    elasticity_mult: float = 1.0,
 ) -> StayDatePricing:
     """Everything price-related for one stay date, computed before any booking is drawn.
 
@@ -307,7 +336,7 @@ def price_stay_date(
     comp_anchor = p_ref * pricing.comp_position
     comp_index = competitor.index((d - config.start).days, k_grid)
 
-    threshold = purchase_threshold(p_ref, reference_beta(k_grid, c), a)
+    threshold = purchase_threshold(p_ref, reference_beta(k_grid, c) * elasticity_mult, a)
     return StayDatePricing(
         occ_price_forecast=occ_forecast,
         own_anchor=own_anchor,

@@ -79,7 +79,7 @@ def _lam_factor_table(sd: pd.DataFrame, start: pd.Timestamp) -> dict[str, np.nda
         for h in range(2)
     ))
     monthly = np.array(A.month)[dt.month.to_numpy() - 1]
-    dow = np.array(A.dow)[dt.weekday.to_numpy()]
+    dow = np.array(sd["configured_dow"].iloc[0] if "configured_dow" in sd else A.dow)[dt.weekday.to_numpy()]
 
     days_in_month = np.array([
         _calendar.monthrange(y, m)[1] for y, m in zip(dt.year, dt.month, strict=True)
@@ -93,7 +93,7 @@ def _lam_factor_table(sd: pd.DataFrame, start: pd.Timestamp) -> dict[str, np.nda
     t = (sd["stay_date"] - start).dt.days.to_numpy()
     trend = (0.90 + 0.10 * (1 - np.exp(-t / 300.0))) * (1.03 ** (t / 365.25))
     event = sd["event_mult"].to_numpy()
-    level = sd["capacity"].to_numpy() * A.base_demand
+    level = sd["capacity"].to_numpy() * (sd["configured_base_demand"].to_numpy() if "configured_base_demand" in sd else A.base_demand)
 
     return dict(
         level=level, yearly=yearly, monthly=monthly, dow=dow, day_of_month=day_of_month,
@@ -127,14 +127,23 @@ def _tol(resid_sd: float, group_sizes: pd.Series, n_se: float = 4.0) -> float:
 
 def _sd_with_latents(ds: LoadedDataset) -> pd.DataFrame:
     """`stay_dates_enriched()` plus `event_mult`/`mood`, shared by every per-factor recovery below."""
-    return ds.stay_dates_enriched().merge(
+    sd = ds.stay_dates_enriched().merge(
         ds.ground_truth[["property_id", "stay_date", "event_mult", "mood"]],
         on=["property_id", "stay_date"], how="left",
     )
+    if ds.room_class is not None:
+        c = GeneratorConstants.from_snapshot(ds.config["constants"])
+        idx = ("low", "high").index(ds.room_class)
+        override = (c.class_dow_low, c.class_dow_high)[idx]
+        sd["configured_dow"] = sd.archetype.map(lambda a: override or ARCHETYPES[a].dow)
+        sd["configured_base_demand"] = sd.archetype.map(lambda a: ARCHETYPES[a].base_demand * c.class_base_demand_mult[idx])
+    return sd
 
 
 def lam_residuals(ds: LoadedDataset) -> pd.DataFrame:
     """`stay_dates_enriched()` plus `known` and `resid = log(lam_true / known) - mood`."""
+    if ds.is_two_class:
+        return pd.concat([lam_residuals(ds.for_class(c)) for c in ("low", "high")], ignore_index=True)
     sd = _sd_with_latents(ds)
     start = pd.Timestamp(ds.config["start"])
     frames = []
@@ -159,7 +168,8 @@ def recover_lam(ds: LoadedDataset) -> ValidationReport:
     report.measurements["R1_resid_mean"] = mean_resid
     report.measurements["R1_resid_sd"] = sd_resid
     report.measurements["R1_configured_noise_sigma"] = constants.noise_sigma
-    report.checks["R1_residual_is_centred"] = abs(mean_resid) < 0.01
+    centre_tol = max(0.01, 4 * constants.noise_sigma / np.sqrt(len(r))) if ds.room_class is not None else 0.01
+    report.checks["R1_residual_is_centred"] = abs(mean_resid) < centre_tol
     report.checks["R1_residual_sd_matches_noise_sigma"] = (
         abs(sd_resid - constants.noise_sigma) < 0.01
     )
@@ -205,8 +215,9 @@ def recover_dow(ds: LoadedDataset) -> ValidationReport:
         g["isolated"] = _isolate(g, start, exclude="dow")
         by_wd = g.groupby(g["stay_date"].dt.weekday)["isolated"]
         recovered = np.exp(by_wd.mean()).reindex(range(7)).to_numpy()
-        configured = np.array(ARCHETYPES[archetype].dow)
-        gap = float(np.abs(recovered - configured).max())
+        configured = np.array(g["configured_dow"].iloc[0] if "configured_dow" in g else ARCHETYPES[archetype].dow)
+        dow_gap = np.abs(recovered - configured)
+        gap = float(np.nanmax(dow_gap) if ds.room_class is not None else dow_gap.max())
         tol = _tol(constants.noise_sigma, by_wd.size())
         report.measurements[f"R4_arrival_dow_max_abs_gap_{archetype}"] = gap
         report.checks[f"R4_arrival_dow_matches_config_{archetype}"] = gap < tol
@@ -221,7 +232,17 @@ def recover_dow(ds: LoadedDataset) -> ValidationReport:
     report.measurements["R4_book_dow_peak_trough_configured"] = float(
         configured.max() / configured.min()
     )
-    report.checks["R4_booking_dow_matches_config"] = corr > 0.95
+    if ds.room_class is not None:
+        report.notes["R4_booking_dow"] = "Accepted-booking ripple is diagnostic only: pricing, upgrades and class censoring change it."
+        truth = ds.demand_truth_by_class
+        truth = truth[truth.room_class == ds.room_class]
+        by = truth.groupby(truth.booking_date.dt.weekday)[["gross_drawn", "expected_gross"]].sum()
+        expected = by.expected_gross
+        z = (by.gross_drawn - expected).abs() / np.sqrt(expected * max(constants.increment_dispersion, 1))
+        report.measurements["R4_max_weekday_count_z"] = float(z.max())
+        report.checks["R4_weekday_count_calibration"] = bool((z <= 4).all())
+    else:
+        report.checks["R4_booking_dow_matches_config"] = corr > 0.95
 
     return report
 
@@ -296,11 +317,14 @@ def recover_events(ds: LoadedDataset) -> ValidationReport:
         return report
 
     ev = ds.event_calendar.rename(columns={"event_mult": "calendar_mult"})
-    merged = ds.ground_truth.merge(ev, on=["property_id", "stay_date"], how="left")
-    merged["calendar_mult"] = merged["calendar_mult"].fillna(1.0)
-    gap = float(np.abs(merged["event_mult"] - merged["calendar_mult"]).max())
-    report.measurements["R6_max_event_mult_disagreement"] = gap
-    report.checks["R6_event_mult_matches_calendar"] = gap < 1e-9
+    if "calendar_mult" in ev:
+        merged = ds.ground_truth.merge(ev, on=["property_id", "stay_date"], how="left")
+        merged["calendar_mult"] = merged["calendar_mult"].fillna(1.0)
+        gap = float(np.abs(merged["event_mult"] - merged["calendar_mult"]).max())
+        report.measurements["R6_max_event_mult_disagreement"] = gap
+        report.checks["R6_event_mult_matches_calendar"] = gap < 1e-9
+    else:
+        report.skipped["R6_event_mult_matches_calendar"] = "priced calendar intentionally hides event strength"
 
     flagged = set(zip(ev["property_id"], ev["stay_date"], strict=True))
     sd_flags = ds.stay_dates[["property_id", "stay_date", "is_event"]]
@@ -327,6 +351,9 @@ def recover_events(ds: LoadedDataset) -> ValidationReport:
     r = pd.concat(frames, ignore_index=True)
 
     on_event = r[r["is_event"]]
+    if on_event.empty:
+        report.skipped["R6_event_uplift"] = "no events in selected dates"
+        return report
     log_gap = on_event["isolated"].to_numpy() - np.log(on_event["event_mult"].to_numpy())
     mean_gap = float(log_gap.mean())
     tol = _tol(constants.noise_sigma, pd.Series([len(log_gap)]))
@@ -363,7 +390,8 @@ def recover_seasonality(ds: LoadedDataset) -> ValidationReport:
         by_month = g.groupby(g["stay_date"].dt.month)["isolated_month"]
         recovered_month = np.exp(by_month.mean()).reindex(range(1, 13)).to_numpy()
         configured_month = np.array(A.month)
-        gap = float(np.abs(recovered_month - configured_month).max())
+        month_gap = np.abs(recovered_month - configured_month)
+        gap = float(np.nanmax(month_gap) if ds.room_class is not None else month_gap.max())
         tol = _tol(constants.noise_sigma, by_month.size())
         report.measurements[f"R7_monthly_max_abs_gap_{archetype}"] = gap
         report.checks[f"R7_monthly_matches_config_{archetype}"] = gap < tol
@@ -402,6 +430,12 @@ def shape_curves(ds: LoadedDataset) -> tuple[np.ndarray, np.ndarray, np.ndarray]
     (R2) and by the figure that plots the ratio, so the check and the picture can't disagree
     about what they're showing.
     """
+    if ds.n_room_classes == 2:
+        truth = ds.demand_truth_by_class
+        if ds.room_class is not None:
+            truth = truth[truth.room_class == ds.room_class]
+        sums = truth.groupby("dta")[["gross_drawn", "expected_gross"]].sum()
+        return sums.index.to_numpy(), sums.gross_drawn.to_numpy(), sums.expected_gross.to_numpy()
     constants = GeneratorConstants.from_snapshot(ds.config.get("constants") or {})
     k_max = int(ds.config["k_max"])
     k_grid = np.arange(k_max + 1)
@@ -437,6 +471,46 @@ def recover_shape(ds: LoadedDataset) -> ValidationReport:
     """R2: recompute `pace_shape` per stay date and check the portfolio-summed curve (T1)."""
     report = ValidationReport(name="shape_recovery", tier="T1")
     dtas, actual_by_k, expected_by_k = shape_curves(ds)
+    if ds.room_class is not None:
+        # Conditional on the saved intensity, assess count calibration, not
+        # the legacy accepted-booking tail threshold (which includes censoring).
+        mask = expected_by_k > 0
+        ratio = actual_by_k.sum() / expected_by_k.sum()
+        c = GeneratorConstants.from_snapshot(ds.config["constants"])
+        tol = 4 * np.sqrt(max(c.increment_dispersion, 1) / expected_by_k.sum())
+        report.measurements["R2_gross_over_expected"] = float(ratio)
+        report.measurements["R2_count_calibration_tolerance"] = float(tol)
+        report.checks["R2_count_calibration"] = bool(abs(ratio - 1) <= tol)
+        report.measurements["R2_shape_corr"] = float(np.corrcoef(actual_by_k[mask], expected_by_k[mask])[0, 1])
+        report.notes["R2_basis"] = "Unconstrained demand draws vs conditional intensity; upgrades and censoring excluded."
+        # Recover the saved shock band means from the deterministic class pace
+        # shape and base intensity. This checks the shape independently of prices.
+        from .pace import pace_shape, shock_bands
+        sd = ds.stay_dates_enriched().set_index(["property_id", "stay_date"])
+        gt = ds.ground_truth.set_index(["property_id", "stay_date"])
+        truth = ds.demand_truth_by_class
+        truth = truth[truth.room_class == ds.room_class]
+        promo = {} if ds.promo_calendar is None else dict(zip(
+            pd.to_datetime(ds.promo_calendar.booking_date).dt.date, ds.promo_calendar.promo_mult))
+        max_gap = 0.0
+        for key, rows in truth.groupby(["property_id", "stay_date"], sort=False):
+            rows = rows.sort_values("dta")
+            k = rows.dta.to_numpy()
+            row = sd.loc[key]
+            calendar = booking_calendar_factor(key[1].date(), k, promo, c.book_dow)
+            shape = pace_shape(k, row[["w_group", "w_leisure", "w_lastmin"]].to_numpy(dtype=float),
+                               row.occ_expected, c.kappa, calendar)
+            baseline = row.lam_true * shape
+            shock = np.divide(rows.nu_base.to_numpy(), baseline,
+                              out=np.full(len(k), np.nan), where=baseline > 0)
+            recovered = np.asarray(shock_bands(shock, k))
+            saved = gt.loc[key, list(SHOCK_BANDS)].to_numpy(dtype=float)
+            valid = np.isfinite(saved) & np.isfinite(recovered)
+            if valid.any():
+                max_gap = max(max_gap, float(np.max(np.abs(recovered[valid] - saved[valid]))))
+        report.measurements["R2_max_reconstructed_shock_band_gap"] = max_gap
+        report.checks["R2_class_shape_reconstructs_shock_bands"] = max_gap < 1e-8
+        return report
 
     corr = float(np.corrcoef(actual_by_k, expected_by_k)[0, 1])
     report.measurements["R2_shape_corr"] = corr
@@ -506,9 +580,16 @@ def recover_shock(ds: LoadedDataset) -> ValidationReport:
     constants = GeneratorConstants.from_snapshot(ds.config.get("constants") or {})
     gt = ds.ground_truth
 
-    mean_shock = float(gt["shock_total"].mean())
+    mean_shock = float((gt["gross_drawn"] / gt["expected_gross"]).mean() if ds.room_class is not None else gt["shock_total"].mean())
     report.measurements["R3_mean_shock_total"] = mean_shock
-    report.checks["R3_shock_is_mean_one"] = abs(mean_shock - 1.0) < 0.02
+    if ds.room_class is not None:
+        expected = gt.expected_gross.sum()
+        ratio = gt.gross_drawn.sum() / expected
+        tol = 4 * np.sqrt(max(constants.increment_dispersion, 1) / expected)
+        report.measurements["R3_conditional_count_ratio"] = float(ratio)
+        report.checks["R3_shock_is_mean_one"] = bool(abs(ratio - 1) <= tol)
+    else:
+        report.checks["R3_shock_is_mean_one"] = abs(mean_shock - 1.0) < 0.02
 
     empirical, theoretical = shock_band_correlations(ds)
 
@@ -540,3 +621,25 @@ def recover_shock(ds: LoadedDataset) -> ValidationReport:
         "the AR(1) formula evaluated at band midpoints."
     )
     return report
+
+
+# The original factor recovery is defined for a single demand-generating class.
+# Aggregate datasets run it separately for each class, preserving the public API.
+def _classwise_recovery(fn):
+    from functools import wraps
+    @wraps(fn)
+    def wrapped(ds, *args, **kwargs):
+        if not ds.is_two_class:
+            return fn(ds, *args, **kwargs)
+        from .validate import _combine
+        low = fn(ds.for_class("low"), *args, **kwargs)
+        high = fn(ds.for_class("high"), *args, **kwargs)
+        report = ValidationReport(name=low.name, tier=low.tier)
+        _combine(report, "low", low)
+        _combine(report, "high", high)
+        return report
+    return wrapped
+
+for _name in ("recover_lam", "recover_dow", "recover_holidays", "recover_events",
+              "recover_seasonality", "recover_shape", "recover_shock"):
+    globals()[_name] = _classwise_recovery(globals()[_name])

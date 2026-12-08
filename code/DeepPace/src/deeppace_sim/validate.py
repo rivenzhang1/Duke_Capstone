@@ -61,6 +61,8 @@ class ValidationReport:
 
 def validate_dataset(ds: LoadedDataset) -> ValidationReport:
     """Exact identities plus plausibility bands."""
+    if ds.n_room_classes == 2:
+        return _validate_two_class(ds)
     report = ValidationReport(name="identities", tier="T0")
     on_books, stay_dates, gt = ds.on_books, ds.stay_dates, ds.ground_truth
     cap = ds.capacity
@@ -228,6 +230,17 @@ def pace_information(
 def anchors(ds: LoadedDataset) -> ValidationReport:
     """T3 — dispersion, pace information, lead time, booking-weekday amplitude."""
     report = ValidationReport(name="anchors", tier="T3")
+    if ds.is_two_class:
+        from dataclasses import replace
+        # The historical external reference bands describe property-level rooms,
+        # not individual classes. Preserve aggregate results and report class diagnostics.
+        aggregate = anchors(replace(ds, room_class="total"))
+        _combine(report, "total", aggregate)
+        for cls in ("low", "high"):
+            child = anchors(ds.for_class(cls))
+            report.measurements.update({f"{cls}_{k}":v for k,v in child.measurements.items()})
+        report.notes["class_anchors"] = "Class values are diagnostics, not calibrated against property-wide reference bands."
+        return report
     constants = GeneratorConstants.from_snapshot(ds.config.get("constants") or {})
     sd = ds.stay_dates_enriched()
 
@@ -309,6 +322,7 @@ def anchors(ds: LoadedDataset) -> ValidationReport:
 _PRICE_LATENT_COLUMNS = (
     "adr", "realized_adr", "final_net_room_revenue", "elasticity_mult", "m_own", "m_comp",
     "comp_index", "own_anchor", "comp_anchor", "threshold", "policy_mult", "occ_price_forecast",
+    "m_cross", "total_price_multiplier", "nu_base", "expected_gross", "gross_drawn",
 )
 # Plausibility band for P*/own_anchor — design §4.3/§8.3. A diagnostic, not a gate.
 Q_BAND = (0.8, 1.2)
@@ -320,6 +334,39 @@ def validate_prices(ds: LoadedDataset) -> ValidationReport:
     Spec: docs/price-elasticity-design-v3.md §8. Identities and leakage are hard checks; the
     `P*/own_anchor` distribution and the competitor-response mean are reported, not gated.
     """
+    if ds.is_two_class:
+        report = ValidationReport(name="prices", tier="T0")
+        if not ds.priced:
+            report.skipped["prices"] = "not an elasticity dataset"
+            return report
+        for cls in ("low", "high"):
+            _combine(report, cls, validate_prices(ds.for_class(cls)))
+        _check_class_sums(ds, report, ["net_room_revenue"])
+        from .price import cross_class_response
+        key = ["property_id", "stay_date", "dta"]
+        pt = ds.price_truth_by_class
+        lo = pt[pt.room_class == "low"].set_index(key)
+        hi = pt[pt.room_class == "high"].set_index(key).reindex(lo.index)
+        c = GeneratorConstants.from_snapshot(ds.config["constants"])
+        ml, mh = cross_class_response(lo.own_anchor * lo.policy_mult,
+            hi.own_anchor * hi.policy_mult, lo.own_anchor, hi.own_anchor,
+            c.cross_elasticity_low_from_high, c.cross_elasticity_high_from_low,
+            c.cross_log_response_scale)
+        report.checks["cross_response"] = bool(np.allclose(lo.m_cross, ml) and np.allclose(hi.m_cross, mh))
+        report.checks["total_price_multiplier"] = bool(np.allclose(pt.total_price_multiplier,
+            pt.m_own * pt.m_comp * pt.m_cross))
+        agg = ds.on_books
+        pos = agg.otb > 0
+        report.checks["aggregate_adr"] = bool(np.allclose(agg.loc[pos, "booked_adr"] * agg.loc[pos, "otb"],
+            agg.loc[pos, "net_room_revenue"]) and agg.loc[~pos, "booked_adr"].isna().all())
+        if ds.full_grid:
+            u = ds.upgrades.set_index(key)
+            ob = ds.on_books_by_class
+            lo = ob[ob.room_class == "low"].set_index(key).reindex(u.index)
+            hi = ob[ob.room_class == "high"].set_index(key).reindex(u.index)
+            price = lo.price_offer if c.upgrade_at_low_price else hi.price_offer
+            report.checks["upgrade_credit_price"] = bool(np.allclose(u.upgrade_revenue, u.upgraded_rooms * price))
+        return report
     report = ValidationReport(name="prices", tier="T0")
     if not ds.priced:
         report.skipped["prices"] = "not an elasticity dataset"
@@ -381,4 +428,64 @@ def validate_prices(ds: LoadedDataset) -> ValidationReport:
     report.measurements["P9_mean_comp_index"] = float(pt["comp_index"].mean())
     report.measurements["P9_mean_m_comp"] = float(pt["m_comp"].mean())
     report.measurements["P9_mean_policy_mult"] = float(pt["policy_mult"].mean())
+    return report
+
+
+def _combine(report, prefix, child):
+    for attr in ("checks", "measurements", "notes", "skipped"):
+        getattr(report, attr).update({f"{prefix}_{k}": v for k, v in getattr(child, attr).items()})
+
+
+def _check_class_sums(ds, report, columns):
+    key = ["property_id", "stay_date", "dta"]
+    agg = ds.on_books.set_index(key)
+    sums = ds.on_books_by_class.groupby(key)[columns].sum().reindex(agg.index)
+    for col in columns:
+        report.checks[f"class_sum_{col}"] = bool(np.allclose(agg[col], sums[col], atol=1e-6))
+
+
+def _validate_two_class(ds):
+    report = ValidationReport(name="identities", tier="T0")
+    if ds.is_two_class:
+        for cls in ("low", "high"):
+            _combine(report, cls, _validate_two_class(ds.for_class(cls)))
+        _check_class_sums(ds, report, ["otb", "gross_cum", "cancel_cum"])
+        caps = ds.properties_by_class.groupby("property_id").capacity.sum()
+        report.checks["class_capacity_sum"] = bool((caps.reindex(ds.capacity.index) == ds.capacity).all())
+        key = ["property_id", "stay_date"]
+        total = ds.stay_dates.set_index(key)
+        summed = ds.stay_dates_by_class.groupby(key)[["rooms_sold", "turned_away", "lam_true"]].sum()
+        report.checks["class_stay_sums"] = bool(np.allclose(total[summed.columns], summed.reindex(total.index)))
+        u = ds.upgrades.sort_values(key + ["dta"], ascending=[True, True, False])
+        pending = (u.upgraded_rooms - u.cancelled_upgrades).groupby([u.property_id, u.stay_date]).cumsum()
+        report.checks["upgrade_cancellations_bounded"] = bool((pending >= 0).all())
+        report.checks["upgrade_counts_nonnegative"] = bool((u[["upgraded_rooms", "cancelled_upgrades"]] >= 0).all().all())
+        return report
+    key = ["property_id", "stay_date"]
+    ob = ds.on_books.sort_values(key + ["dta"], ascending=[True, True, False])
+    gt = ds.ground_truth.set_index(key)
+    final = ob[ob.dta == 0].set_index(key).reindex(gt.index)
+    report.checks["unique_cells"] = not ob.duplicated(key + ["dta"]).any()
+    report.checks["gross_minus_cancel"] = bool((ob.gross_cum - ob.cancel_cum == ob.otb).all())
+    report.checks["nonnegative_otb"] = bool((ob.otb >= 0).all())
+    report.checks["rooms_sold"] = bool((final.otb == gt.rooms_sold).all())
+    for col in ("gross_cum", "cancel_cum"):
+        report.checks[f"monotone_{col}"] = bool((ob.groupby(key)[col].diff().fillna(0) >= 0).all())
+    if ds.config["constants"].get("capacity_enforced", True):
+        report.checks["capacity"] = bool((ob.otb <= ob.property_id.map(ds.capacity)).all())
+        if ds.full_grid:
+            can = ob.groupby(key).cancel_cum.diff().fillna(ob.cancel_cum)
+            report.checks["capacity_before_cancellations"] = bool(((ob.otb + can) <= ob.property_id.map(ds.capacity)).all())
+            peak = (ob.otb + can).groupby([ob.property_id, ob.stay_date]).max()
+            censored = gt[gt.turned_away > 0]
+            report.checks["turnaway_capacity"] = bool((peak.reindex(censored.index) >=
+                censored.index.get_level_values("property_id").map(ds.capacity)).all())
+    u = ds.upgrades.groupby(key).upgraded_rooms.sum().reindex(gt.index)
+    adjusted = u if ds.room_class == "low" else -u
+    report.checks["gross_conservation"] = bool((final.gross_cum + gt.turned_away + adjusted == gt.gross_drawn).all())
+    report.checks["censoring"] = bool((gt.was_censored == (gt.turned_away > 0)).all())
+    report.checks["weights"] = bool(np.allclose(gt[["w_group","w_leisure","w_lastmin"]].sum(axis=1), 1))
+    report.measurements["gross_over_expected"] = float(gt.gross_drawn.sum()/gt.expected_gross.sum())
+    report.measurements["mean_occupancy"] = float(ds.stay_dates_enriched().occ.mean())
+    report.measurements["closeout_frequency"] = float(gt.was_censored.mean())
     return report

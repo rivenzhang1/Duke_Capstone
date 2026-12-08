@@ -14,7 +14,7 @@ Usage:
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -43,6 +43,35 @@ class LoadedDataset:
     difference the cumulative columns. On the bucketed grid only the dense `dta <= 14` region
     qualifies, which limits how much of a promo's effect is visible.
     """
+
+    properties_by_class: pd.DataFrame | None = None
+    stay_dates_by_class: pd.DataFrame | None = None
+    ground_truth_by_class: pd.DataFrame | None = None
+    on_books_by_class: pd.DataFrame | None = None
+    price_truth_by_class: pd.DataFrame | None = None
+    demand_truth_by_class: pd.DataFrame | None = None
+    upgrades: pd.DataFrame | None = None
+    room_class: str | None = None
+
+    @property
+    def n_room_classes(self) -> int:
+        return int(self.config.get("constants", {}).get("n_room_classes", 1))
+
+    @property
+    def is_two_class(self) -> bool:
+        return self.n_room_classes == 2 and self.room_class is None
+
+    def for_class(self, room_class: str) -> LoadedDataset:
+        if self.n_room_classes != 2 or room_class not in ("low", "high"):
+            raise ValueError("room_class must be low or high in a two-class dataset")
+        def select(df):
+            return None if df is None else df.loc[df.room_class == room_class].copy()
+        return replace(self, room_class=room_class,
+            properties=select(self.properties_by_class),
+            stay_dates=select(self.stay_dates_by_class),
+            ground_truth=select(self.ground_truth_by_class),
+            on_books=select(self.on_books_by_class),
+            price_truth=select(self.price_truth_by_class))
 
     @property
     def has_latents(self) -> bool:
@@ -141,4 +170,11 @@ class LoadedDataset:
             event_calendar=maybe("event_calendar.parquet"),
             full_grid=use_full,
             price_truth=maybe("price_truth.parquet"),
+            properties_by_class=maybe("properties_by_class.parquet"),
+            stay_dates_by_class=maybe("stay_dates_by_class.parquet"),
+            ground_truth_by_class=maybe("ground_truth_by_class.parquet"),
+            on_books_by_class=maybe("on_books_by_class.parquet" if use_full else "on_books_bucketed_by_class.parquet"),
+            price_truth_by_class=maybe("price_truth_by_class.parquet"),
+            demand_truth_by_class=maybe("demand_truth_by_class.parquet"),
+            upgrades=maybe("upgrades.parquet"),
         )

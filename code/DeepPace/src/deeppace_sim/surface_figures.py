@@ -21,6 +21,18 @@ from deeppace_sim.dataset import LoadedDataset
 from deeppace_sim.figures import INK, INK_2, SURFACE, Figure, _header, _save, _style
 
 
+
+from functools import wraps
+
+def _class_figure(fn):
+    @wraps(fn)
+    def wrapped(ds, *args, room_class=None, **kwargs):
+        if room_class is not None:
+            ds = ds.for_class(room_class)
+        return fn(ds, *args, **kwargs)
+    return wrapped
+
+@_class_figure
 def fig_booking_surface(
     ds: LoadedDataset,
     out_path: Path,
@@ -28,6 +40,7 @@ def fig_booking_surface(
     arrival_start: str | None = None,
     arrival_end: str | None = None,
     dta_max: int = 180,
+    normalized: bool = False,
 ) -> Figure:
     """The (arrival_date, DTA) -> OTB surface: portfolio-wide by default, or one property.
 
@@ -53,6 +66,9 @@ def fig_booking_surface(
     grid = sub.pivot_table(index="stay_date", columns="dta", values="otb",
                             aggfunc=agg).sort_index()
     grid = grid.reindex(columns=sorted(grid.columns))
+    if normalized:
+        capacity = ds.capacity.sum() if property_id is None else ds.capacity.loc[property_id]
+        grid = grid / capacity
     arrivals = grid.index
     dtas = grid.columns.to_numpy(dtype=float)
 
@@ -72,12 +88,12 @@ def fig_booking_surface(
     n_ticks = min(8, len(arrivals))
     tick_idx = np.linspace(0, len(arrivals) - 1, n_ticks).astype(int)
     ax.set_xticks(tick_idx)
-    ax.set_xticklabels([arrivals[i].strftime("%b %-d") for i in tick_idx], rotation=20,
+    ax.set_xticklabels([arrivals[i].strftime("%b %d") for i in tick_idx], rotation=20,
                         ha="right", fontsize=7.5, color=INK_2)
     ax.set_ylim(dta_max, 0)
     ax.set_xlabel("Arrival Date", color=INK_2, labelpad=14)
     ax.set_ylabel("DTA", color=INK_2, labelpad=8)
-    ax.set_zlabel("OTB", color=INK_2, labelpad=6)
+    ax.set_zlabel("Occupancy" if normalized else "OTB", color=INK_2, labelpad=6)
     ax.tick_params(colors=INK_2, labelsize=7.5)
     ax.view_init(elev=22, azim=-60)
     ax.xaxis.pane.set_facecolor(SURFACE)
@@ -92,8 +108,8 @@ def fig_booking_surface(
               f"capacity {int(props.loc[property_id, 'capacity'])})"
     _header(
         fig, "The booking-pace surface",
-        f"{ds.root.name}, {who} — rooms on the books by (arrival date, days-to-arrival), "
+        f"{ds.root.name}{' / ' + ds.room_class if ds.room_class else ''}, {who} — rooms on the books by (arrival date, days-to-arrival), "
         f"{arrivals.min():%Y-%m-%d} to {arrivals.max():%Y-%m-%d}",
         top=0.92,
     )
-    return _save(fig, out_path, f"The booking-pace surface ({who}) in {ds.root.name}.")
+    return _save(fig, out_path, f"The booking-pace surface ({who}) in {ds.root.name}{' / ' + ds.room_class if ds.room_class else ''}.")

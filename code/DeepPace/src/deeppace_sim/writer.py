@@ -83,6 +83,14 @@ class DatasetPaths:
     config: Path
     on_books: Path | None = None
     price_truth: Path | None = None
+    properties_by_class: Path | None = None
+    stay_dates_by_class: Path | None = None
+    ground_truth_by_class: Path | None = None
+    on_books_by_class: Path | None = None
+    on_books_bucketed_by_class: Path | None = None
+    price_truth_by_class: Path | None = None
+    demand_truth_by_class: Path | None = None
+    upgrades: Path | None = None
 
 
 def bucket_on_books(df: pd.DataFrame, dta_grid: tuple[int, ...]) -> pd.DataFrame:
@@ -118,6 +126,9 @@ def write_dataset(
     scenario: dict | None = None,
 ) -> DatasetPaths:
     """`scenario` describes the price policy the portfolio was simulated under (elasticity only)."""
+    if config.constants.n_room_classes == 2:
+        from deeppace_sim.class_dataset import write_two_class
+        return write_two_class(portfolio, config, out_dir, bucketed_only, scenario)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     priced = config.constants.elasticity_enabled
