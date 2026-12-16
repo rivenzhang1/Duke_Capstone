@@ -46,6 +46,7 @@ from datetime import date
 
 import numpy as np
 
+from deeppace_sim.calendar_frame import calendar_anchor
 from deeppace_sim.config import ArchetypeConfig, GeneratorConstants, SimConfig
 from deeppace_sim.demand import public_demand_intensity
 from deeppace_sim.streams import day_stream, keyed_stream
@@ -315,8 +316,9 @@ def price_stay_date(
     """
     c = config.constants
     a = c.purchase_shape
+    anchor = calendar_anchor(config)  # config.start unless constants.fixed_calendar
 
-    lam_public = public_demand_intensity(archetype_cfg, capacity, d, config.start, is_event)
+    lam_public = public_demand_intensity(archetype_cfg, capacity, d, anchor, is_event)
     if c.pricing_forecast_sigma > 0.0:
         u = float(day_stream(config.seed, "pricing_forecast", property_id, d).normal())
         lam_public *= float(np.exp(c.pricing_forecast_sigma * u))
@@ -334,7 +336,7 @@ def price_stay_date(
 
     p_ref = price_reference(base_adr, archetype_cfg, d, c.reference_dow_month_damp)
     comp_anchor = p_ref * pricing.comp_position
-    comp_index = competitor.index((d - config.start).days, k_grid)
+    comp_index = competitor.index((d - anchor).days, k_grid)
 
     threshold = purchase_threshold(p_ref, reference_beta(k_grid, c) * elasticity_mult, a)
     return StayDatePricing(

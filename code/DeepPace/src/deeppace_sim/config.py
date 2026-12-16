@@ -213,6 +213,18 @@ class GeneratorConstants:
     # --- capacity ---
     capacity_enforced: bool = True
 
+    # --- opt-in corrections (Dec 2026) ---
+    # Left out of the snapshot and hash while False (OPT_IN_FIELDS), so default runs are unchanged.
+    one_class_cancel_slots: bool = False
+    """One-class walk: when a day is partly accepted, keep only cancellations of accepted bookings.
+
+    The original rule keeps each one with probability take / want, so a day can lose more rooms
+    than it booked. This uses the same slot rule as `apply_capacity_two_class`.
+    """
+    fixed_calendar: bool = False
+    """Take trend, mood, events, promos and competitor paths from one fixed calendar, so a stay
+    night does not depend on the window. See `calendar_frame.py`."""
+
     # --- room classes (opt-in) — low/high price tiers sharing one property ---
     # Every field from here down is in ROOM_CLASS_FIELDS: dropped from the hash and the
     # snapshot while `n_room_classes <= 1`, exactly like PRICE_FIELDS below. n_room_classes=1
@@ -351,12 +363,16 @@ ROOM_CLASS_FIELDS: tuple[str, ...] = (
     "cross_log_response_scale",
 )
 
+OPT_IN_FIELDS: tuple[str, ...] = ("one_class_cancel_slots", "fixed_calendar")
+
 # Bumped on any change to stream purpose ids, key structure, or which draw uses which stream.
 # Generator semantics that no GeneratorConstants field captures, so it goes into the enabled hash.
 # The registry itself lives in `streams.py`; the version lives here so hashing needs no import.
 STREAM_LAYOUT_VERSION = 1
 PRICE_SCHEMA_VERSION = "price-v1"
 ROOM_CLASS_SCHEMA_VERSION = "room-class-v3"
+# Bumped on any change to the calendar in calendar_frame.py or streams.calendar_stream.
+FIXED_CALENDAR_SCHEMA_VERSION = "calendar-v1"
 
 
 def _validate_room_class_constants(c: GeneratorConstants) -> None:
@@ -441,6 +457,9 @@ def constants_snapshot(constants: GeneratorConstants) -> dict:
     if constants.n_room_classes <= 1:
         for name in ROOM_CLASS_FIELDS:
             snap.pop(name)
+    for name in OPT_IN_FIELDS:
+        if not getattr(constants, name):
+            snap.pop(name)
     return snap
 
 
@@ -478,6 +497,8 @@ def generator_hash(constants: GeneratorConstants) -> str:
         content["price_schema_version"] = PRICE_SCHEMA_VERSION
     if constants.n_room_classes > 1:
         content["room_class_schema_version"] = ROOM_CLASS_SCHEMA_VERSION
+    if constants.fixed_calendar:
+        content["fixed_calendar_schema_version"] = FIXED_CALENDAR_SCHEMA_VERSION
     payload = json.dumps(_canonical(content), sort_keys=True)
     return hashlib.sha256(payload.encode()).hexdigest()[:12]
 

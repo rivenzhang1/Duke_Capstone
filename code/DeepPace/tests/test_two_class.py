@@ -4,13 +4,13 @@ from datetime import date
 import numpy as np
 import pytest
 
-from .config import GeneratorConstants, SimConfig
-from .curve import apply_capacity_two_class
-from .dataset import LoadedDataset
-from .generate import simulate_portfolio
-from .recovery import recover_shape
-from .validate import validate_dataset, validate_prices
-from .writer import write_dataset
+from deeppace_sim.config import GeneratorConstants, SimConfig
+from deeppace_sim.curve import apply_capacity_two_class
+from deeppace_sim.dataset import LoadedDataset
+from deeppace_sim.generate import simulate_portfolio
+from deeppace_sim.recovery import recover_shape
+from deeppace_sim.validate import validate_dataset, validate_prices
+from deeppace_sim.writer import write_dataset
 
 
 @pytest.mark.parametrize("priced", [False, True])

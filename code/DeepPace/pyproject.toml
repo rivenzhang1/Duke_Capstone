@@ -25,6 +25,10 @@ eval = [
 viz = [
     "matplotlib>=3.9",
 ]
+# rl_env.py / rl_env_ruzhan.py (gymnasium environments over interactive.BookingEpisode)
+rl = [
+    "gymnasium>=1.0",
+]
 
 [build-system]
 requires = ["hatchling"]

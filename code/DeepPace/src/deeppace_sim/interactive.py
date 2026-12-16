@@ -5,10 +5,10 @@ import math
 
 import numpy as np
 
-from .calendars import build_event_calendar
+from .calendar_frame import calendar_anchor, events_and_mood, frame_config
 from .config import ARCHETYPES, GeneratorConstants, SimConfig
 from .curve import draw_increments
-from .demand import demand_intensity, mood_path
+from .demand import demand_intensity
 from .generate import portfolio_streams, promo_calendar
 from .pace import booking_calendar_factor, booking_intensity, mixture_weights, pace_shape, pace_shock
 from .price import (
@@ -111,19 +111,19 @@ class BookingEpisode:
         rng = prop_rngs[property_index]
         self.capacity = int(rng.integers(A.cap[0], A.cap[1] + 1))
         self.base_adr = float(rng.uniform(*A.adr))
-        events = build_event_calendar(rng, A, config.start, config.end)
+        events, mood = events_and_mood(rng, A, config, self.property_id)
         self.is_event = stay_date in events
-        n_days = (config.end - config.start).days + 1
-        mood = mood_path(rng, n_days, c.mood_phi, c.mood_sigma, c.mood_burn_in)
+        anchor = calendar_anchor(config)  # config.start unless constants.fixed_calendar
         k = np.arange(config.k_max + 1)
         calendar = booking_calendar_factor(stay_date, k, promo_calendar(config), c.book_dow)
         prop_pricing = sample_property_pricing(config.seed, self.property_id, c)
-        competitor = competitor_paths(config, self.property_id, market_path(config))
+        frame = frame_config(config)
+        competitor = competitor_paths(frame, self.property_id, market_path(frame))
         event_mult = events.get(stay_date, 1.0)
 
         if not self.two_class:
             streams = DayStreams.keyed(config.seed, self.property_id, stay_date)
-            lam = demand_intensity(A, self.capacity, stay_date, config.start, mood,
+            lam = demand_intensity(A, self.capacity, stay_date, anchor, mood,
                                    event_mult, streams.eps, c.noise_sigma)
             occ = float(np.clip(lam * (1 - c.expected_wash) / self.capacity, 0, 1.3))
             weights = mixture_weights(stay_date, occ, self.is_event, respond=c.mixture_response)
@@ -164,10 +164,10 @@ class BookingEpisode:
         s_high = DayStreams.keyed_class(config.seed, self.property_id, stay_date, class_id=1)
 
         lam_low = demand_intensity(
-            A_low, self.capacity_low, stay_date, config.start, mood, event_mult, s_low.eps, c.noise_sigma
+            A_low, self.capacity_low, stay_date, anchor, mood, event_mult, s_low.eps, c.noise_sigma
         )
         lam_high = demand_intensity(
-            A_high, self.capacity_high, stay_date, config.start, mood, event_mult, s_high.eps, c.noise_sigma
+            A_high, self.capacity_high, stay_date, anchor, mood, event_mult, s_high.eps, c.noise_sigma
         )
         occ_low = float(np.clip(lam_low * (1.0 - c.expected_wash) / self.capacity_low, 0.0, 1.3))
         occ_high = float(np.clip(lam_high * (1.0 - c.expected_wash) / self.capacity_high, 0.0, 1.3))

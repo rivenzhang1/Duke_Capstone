@@ -31,7 +31,8 @@ was 78% of all censored dates. `sold_out` is therefore not the censoring indicat
 Public surface:
     draw_increments(rng, intensity, dispersion) -> np.ndarray
     draw_cancellations(rng, gross, w_group, constants) -> tuple[np.ndarray, np.ndarray]
-    apply_capacity(gross, cancel_origin, cancel_target, capacity, rng, enforced, price_offer)
+    apply_capacity(gross, cancel_origin, cancel_target, capacity, rng, enforced, price_offer,
+                   cancel_slots)
         -> CurveResult
     apply_capacity_two_class(...) -> (CurveResult, CurveResult, UpgradeResult | None)
         coupled per-DTA capacity walk for two room classes, with low -> high upgrades
@@ -180,6 +181,7 @@ def apply_capacity(
     rng: np.random.Generator,
     enforced: bool = True,
     price_offer: np.ndarray | None = None,
+    cancel_slots: bool = False,
 ) -> CurveResult:
     """Walk DTA from the far end inwards, accepting bookings while they fit.
 
@@ -189,6 +191,8 @@ def apply_capacity(
 
     With `price_offer`, the result also carries the transaction accounting `revenue_ledger` needs.
     That is pure bookkeeping on the same walk: no extra draws, no change to what is accepted.
+
+    `cancel_slots`: see `GeneratorConstants.one_class_cancel_slots`.
     """
     k_max = len(gross) - 1
     cancel_all = np.bincount(cancel_target, minlength=k_max + 1)[: k_max + 1]
@@ -245,7 +249,13 @@ def apply_capacity(
             if len(targets):
                 # a rejected booking never happened, so it cannot wash: keep its cancellations
                 # with the same probability that its booking was accepted
-                keep = targets if take == want else targets[rng.random(len(targets)) < take / want]
+                if take == want:
+                    keep = targets
+                elif cancel_slots:
+                    # same slot rule as apply_capacity_two_class
+                    keep = targets[rng.choice(want, size=len(targets), replace=False) < take]
+                else:
+                    keep = targets[rng.random(len(targets)) < take / want]
                 if len(keep):
                     np.add.at(pending, keep, 1)
                     if pending_revenue is not None:
