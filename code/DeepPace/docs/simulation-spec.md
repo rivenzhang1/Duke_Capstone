@@ -23,3 +23,14 @@ Enabled and disabled datasets must not be treated as the same output schema.
 
 The pricing formulas and information boundary are specified in
 [price-elasticity-design-v3.md](price-elasticity-design-v3.md).
+
+## Opt-in corrections
+
+Both off by default; when off they are not written to `config.json`.
+
+`one_class_cancel_slots`: when a day accepts `take` of `want` requests, its cancellations are
+given distinct booking slots and only those on accepted slots are kept.
+
+`fixed_calendar`: trend and mood count from 2023-01-01; events, promos and competitor paths are
+drawn on 2023-01-01 to 2031-12-31. The window must be inside that range. The written event and
+promo calendars only hold dates in the window.

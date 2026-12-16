@@ -27,6 +27,7 @@ from deeppace_sim.recovery import (
     lam_residuals,
     shape_curves,
     shock_band_correlations,
+    trend_anchor,
 )
 
 ARCHETYPE_COLOURS = {
@@ -189,7 +190,7 @@ def fig_shock_bands(ds: LoadedDataset, out_path: Path) -> Figure:
 
 
 def _dow_table(ds: LoadedDataset) -> pd.DataFrame:
-    start = pd.Timestamp(ds.config["start"])
+    start = trend_anchor(ds)
     sd = _sd_with_latents(ds)
     rows = []
     for archetype, g in sd.groupby("archetype", sort=True):
@@ -203,7 +204,7 @@ def _dow_table(ds: LoadedDataset) -> pd.DataFrame:
 
 
 def _holiday_table(ds: LoadedDataset) -> pd.DataFrame:
-    start = pd.Timestamp(ds.config["start"])
+    start = trend_anchor(ds)
     sd = _sd_with_latents(ds)
     years = sorted(sd["stay_date"].dt.year.unique())
     rows = []
@@ -224,7 +225,7 @@ def _holiday_table(ds: LoadedDataset) -> pd.DataFrame:
 
 
 def _monthly_table(ds: LoadedDataset) -> pd.DataFrame:
-    start = pd.Timestamp(ds.config["start"])
+    start = trend_anchor(ds)
     sd = _sd_with_latents(ds)
     rows = []
     for archetype, g in sd.groupby("archetype", sort=True):
@@ -289,7 +290,7 @@ def fig_yearly_seasonality(ds: LoadedDataset, out_path: Path,
                             archetypes: tuple[str, str] = ("urban_business", "resort")) -> Figure:
     """R7 (yearly): the smooth Fourier factor, recovered pointwise per exact day-of-year."""
     plt = _style()
-    start = pd.Timestamp(ds.config["start"])
+    start = trend_anchor(ds)
     sd = _sd_with_latents(ds)
 
     fig, axes = plt.subplots(1, len(archetypes), figsize=(11.5, 4.2), sharey=True)

@@ -22,6 +22,7 @@ directly, evaluated against 1D baselines that see the same numbers with the geom
 | ------------------------- | ---------------------------------------------------- |
 | `docs/design.md`          | Live engineering spec and decision log — start here |
 | `docs/simulation-spec.md` | Normative Phase I dataset spec                       |
+| `docs/validation-2026-12.md` | Dec 2026 checks and open questions |
 | `CLAUDE.md`               | Working conventions for this repo                    |
 
 ## Setup
@@ -30,6 +31,8 @@ directly, evaluated against 1D baselines that see the same numbers with the geom
 uv sync                    # base: simulator only, no torch
 uv sync --extra net        # + torch and Chronos-2, for Phase II
 uv sync --extra eval       # + lightgbm/sklearn baselines
+uv sync --extra rl         # + gymnasium, for rl_env.py / rl_env_ruzhan.py
+uv run pytest              # simulator tests in tests/
 ```
 
 ## Optional price-demand response

@@ -48,7 +48,8 @@ from datetime import date, timedelta
 
 import numpy as np
 
-from deeppace_sim.calendars import build_event_calendar, build_promo_calendar, is_holiday
+from deeppace_sim.calendar_frame import calendar_anchor, events_and_mood, fixed_promos, frame_config
+from deeppace_sim.calendars import build_promo_calendar, is_holiday
 from deeppace_sim.config import ARCHETYPES, SimConfig
 from deeppace_sim.curve import (
     RevenueLedger,
@@ -60,7 +61,7 @@ from deeppace_sim.curve import (
     draw_increments,
     revenue_ledger,
 )
-from deeppace_sim.demand import demand_intensity, mood_path
+from deeppace_sim.demand import demand_intensity
 from deeppace_sim.pace import (
     booking_calendar_factor,
     booking_intensity,
@@ -188,10 +189,13 @@ def promo_calendar(config: SimConfig) -> dict[date, float]:
     """The planted flash-sale booking dates — ground truth for the diagonal checks.
 
     Built through this one function by both the generator and the writer, so the persisted
-    calendar cannot drift from the one the bookings were drawn against.
+    calendar cannot drift from the one the bookings were drawn against. With
+    `constants.fixed_calendar`, the window's booking dates cut from the fixed calendar.
     """
     c = config.constants
     _, promo_rng, _ = portfolio_streams(config)
+    if c.fixed_calendar:
+        return fixed_promos(promo_rng, config)
     return build_promo_calendar(
         promo_rng,
         config.start - timedelta(days=config.k_max),
@@ -224,7 +228,8 @@ def simulate_portfolio(
         policy_low = policy_high = policy
     id_rng, _, prop_rngs = portfolio_streams(config)
     promo = promo_calendar(config)
-    z_market = market_path(config) if enabled else None
+    z_market = market_path(frame_config(config)) if enabled else None
+    anchor = calendar_anchor(config)  # config.start unless constants.fixed_calendar
 
     property_ids = id_rng.permutation(np.arange(10000, 100000))[: config.n_props]
     archetypes = list(ARCHETYPES.keys())
@@ -264,19 +269,22 @@ def simulate_portfolio(
             # class's (= the original single-class) random draws.
             rng_high = room_class_stream(config.seed, property_id, class_id=1)
 
+        events, mood = events_and_mood(rng, A, config, property_id)  # property stream, in order
         prop = PropertyState(
             property_id=property_id,
             archetype=archetype,
             capacity=capacity,
             base_adr=base_adr,
             base_demand=A.base_demand,
-            event_calendar=build_event_calendar(rng, A, config.start, config.end),
-            mood=mood_path(rng, n_days, c.mood_phi, c.mood_sigma, c.mood_burn_in),
+            event_calendar=events,
+            mood=mood,
             pricing=sample_property_pricing(config.seed, property_id, c) if enabled else None,
             capacity_low=cap_low, capacity_high=cap_high,
             base_adr_low=adr_low, base_adr_high=adr_high,
         )
-        competitor = competitor_paths(config, property_id, z_market) if enabled else None
+        competitor = (
+            competitor_paths(frame_config(config), property_id, z_market) if enabled else None
+        )
 
         results = []
         for offset in range(n_days):
@@ -289,7 +297,7 @@ def simulate_portfolio(
                 s = DayStreams.keyed(config.seed, property_id, d) if enabled else DayStreams.legacy(rng)
 
                 lam = demand_intensity(
-                    A, capacity, d, config.start, prop.mood, event_mult, s.eps, c.noise_sigma
+                    A, capacity, d, anchor, prop.mood, event_mult, s.eps, c.noise_sigma
                 )
                 # expected *net* fullness — see GeneratorConstants.expected_wash
                 occ_expected = float(
@@ -318,6 +326,7 @@ def simulate_portfolio(
                 curve = apply_capacity(
                     gross, cancel_origin, cancel_target, capacity, s.capacity, c.capacity_enforced,
                     price_offer=pricing.price_offer if pricing is not None else None,
+                    cancel_slots=c.one_class_cancel_slots,
                 )
 
                 results.append(StayDateResult(
@@ -330,7 +339,7 @@ def simulate_portfolio(
                     sold_out=curve.rooms_sold >= capacity,
                     was_censored=curve.was_censored,
                     lam_true=lam, is_event=is_event, is_holiday=is_holiday(d), weights=w,
-                    event_mult=event_mult, mood=float(prop.mood[offset]),
+                    event_mult=event_mult, mood=float(prop.mood[(d - anchor).days]),
                     gross_drawn=curve.gross_drawn,
                     shock_total=float(curve.gross_drawn / lam) if lam > 0 else 1.0,
                     shock_bands=shock_bands(shock, k_grid),
@@ -351,10 +360,10 @@ def simulate_portfolio(
             calendar = booking_calendar_factor(d, k_grid, promo, c.book_dow)
 
             lam_low = demand_intensity(
-                A_low, cap_low, d, config.start, prop.mood, event_mult, s_low.eps, c.noise_sigma
+                A_low, cap_low, d, anchor, prop.mood, event_mult, s_low.eps, c.noise_sigma
             )
             lam_high = demand_intensity(
-                A_high, cap_high, d, config.start, prop.mood, event_mult, s_high.eps, c.noise_sigma
+                A_high, cap_high, d, anchor, prop.mood, event_mult, s_high.eps, c.noise_sigma
             )
             occ_expected_low = float(np.clip(lam_low * (1.0 - c.expected_wash) / cap_low, 0.0, 1.3))
             occ_expected_high = float(np.clip(lam_high * (1.0 - c.expected_wash) / cap_high, 0.0, 1.3))
@@ -497,7 +506,7 @@ def simulate_portfolio(
                 was_censored=turned_away_total > 0,
                 lam_true=lam_total, is_event=is_event, is_holiday=is_holiday(d),
                 weights=w_total,
-                event_mult=event_mult, mood=float(prop.mood[offset]),
+                event_mult=event_mult, mood=float(prop.mood[(d - anchor).days]),
                 gross_drawn=gross_drawn_total,
                 shock_total=float(gross_drawn_total / lam_total) if lam_total > 0 else 1.0,
                 shock_bands=bands_total,

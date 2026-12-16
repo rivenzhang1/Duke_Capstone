@@ -49,6 +49,7 @@ import calendar as _calendar
 import numpy as np
 import pandas as pd
 
+from deeppace_sim.calendar_frame import CAL_START
 from deeppace_sim.calendars import holiday_dates, holiday_multiplier
 from deeppace_sim.config import ARCHETYPES, COMPONENTS, GeneratorConstants
 from deeppace_sim.dataset import LoadedDataset
@@ -57,6 +58,13 @@ from deeppace_sim.validate import ValidationReport
 
 SHOCK_BANDS = ("shock_band_0_7", "shock_band_8_30", "shock_band_31_90", "shock_band_91_up")
 _BAND_EDGES = (7, 30, 90)
+
+
+def trend_anchor(ds: LoadedDataset) -> pd.Timestamp:
+    """Day 0 of the trend: config start, or the calendar start with fixed_calendar."""
+    if ds.config.get("constants", {}).get("fixed_calendar", False):
+        return pd.Timestamp(CAL_START)
+    return pd.Timestamp(ds.config["start"])
 
 
 def _lam_factor_table(sd: pd.DataFrame, start: pd.Timestamp) -> dict[str, np.ndarray]:
@@ -145,7 +153,7 @@ def lam_residuals(ds: LoadedDataset) -> pd.DataFrame:
     if ds.is_two_class:
         return pd.concat([lam_residuals(ds.for_class(c)) for c in ("low", "high")], ignore_index=True)
     sd = _sd_with_latents(ds)
-    start = pd.Timestamp(ds.config["start"])
+    start = trend_anchor(ds)
     frames = []
     for _, g in sd.groupby("archetype", sort=True):
         g = g.copy()
@@ -206,7 +214,7 @@ def recover_dow(ds: LoadedDataset) -> ValidationReport:
         return report
 
     constants = GeneratorConstants.from_snapshot(ds.config.get("constants") or {})
-    start = pd.Timestamp(ds.config["start"])
+    start = trend_anchor(ds)
     sd = _sd_with_latents(ds)
 
     # --- arrival-side: A.dow, one archetype at a time ---
@@ -263,7 +271,7 @@ def recover_holidays(ds: LoadedDataset) -> ValidationReport:
         return report
 
     constants = GeneratorConstants.from_snapshot(ds.config.get("constants") or {})
-    start = pd.Timestamp(ds.config["start"])
+    start = trend_anchor(ds)
     sd = _sd_with_latents(ds)
     years = sorted(sd["stay_date"].dt.year.unique())
 
@@ -341,7 +349,7 @@ def recover_events(ds: LoadedDataset) -> ValidationReport:
         return report
 
     constants = GeneratorConstants.from_snapshot(ds.config.get("constants") or {})
-    start = pd.Timestamp(ds.config["start"])
+    start = trend_anchor(ds)
     sd = _sd_with_latents(ds)
     frames = []
     for _, g in sd.groupby("archetype", sort=True):
@@ -379,7 +387,7 @@ def recover_seasonality(ds: LoadedDataset) -> ValidationReport:
         return report
 
     constants = GeneratorConstants.from_snapshot(ds.config.get("constants") or {})
-    start = pd.Timestamp(ds.config["start"])
+    start = trend_anchor(ds)
     sd = _sd_with_latents(ds)
 
     for archetype, g in sd.groupby("archetype", sort=True):

@@ -26,6 +26,7 @@ Public surface:
     keyed_stream(seed, purpose, *ids) -> np.random.Generator
     day_stream(seed, purpose, property_id, d) -> np.random.Generator
     DayStreams (dataclass) .legacy(rng) / .keyed(seed, property_id, d)
+    room_class_stream(seed, property_id, class_id), calendar_stream(seed, property_id)
 """
 
 from __future__ import annotations
@@ -100,4 +101,13 @@ def room_class_stream(seed: int, property_id: int, class_id: int) -> np.random.G
     `PURPOSE` id above.
     """
     ss = np.random.SeedSequence(entropy=seed, spawn_key=(9000, property_id, class_id))
+    return np.random.default_rng(ss)
+
+
+def calendar_stream(seed: int, property_id: int) -> np.random.Generator:
+    """RNG for the later years of the fixed calendar (`calendar_frame.py`).
+
+    Key (9100, property_id): separate from the legacy (i,) streams and the PURPOSE ids.
+    """
+    ss = np.random.SeedSequence(entropy=seed, spawn_key=(9100, property_id))
     return np.random.default_rng(ss)
